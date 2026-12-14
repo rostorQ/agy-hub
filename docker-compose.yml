@@ -1,0 +1,47 @@
+services:
+  agy-hub:
+    image: ghcr.io/rostorq/agy-hub:latest
+    container_name: agy-hub
+    restart: unless-stopped
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
+    env_file:
+      - .env
+    environment:
+      TZ: ${TZ:-Asia/Seoul}
+      DATABASE_PATH: /data/app.db
+      APP_STATIC_DIR: /app/static
+      WORKSPACE_WORK_DIR: /workspace/_work
+    ports:
+      # NPM이 호스트/브릿지 IP로 접근할 수 있도록 바인딩 (OCI 방화벽에서 7683 외부 미개방 유지)
+      # NPM과 동일 Docker 네트워크로 직접 붙일 경우 이 ports 블록은 제거해도 됩니다.
+      - "${APP_BIND_IP:-0.0.0.0}:${APP_PORT:-7683}:8000"
+    volumes:
+      - ./data:/data
+      - ${WORKSPACE_WORK_DIR:-/workspace/_work}:/workspace/_work
+    networks:
+      - agy-hub-net
+
+  # PIN 설정/초기화 전용 명령어 (실행: docker compose run --rm set-pin)
+  set-pin:
+    image: ghcr.io/rostorq/agy-hub:latest
+    profiles:
+      - tools
+    env_file:
+      - .env
+    environment:
+      TZ: ${TZ:-Asia/Seoul}
+      DATABASE_PATH: /data/app.db
+    volumes:
+      - ./data:/data
+    stdin_open: true
+    tty: true
+    command: ["python", "-m", "app.cli", "set-pin"]
+
+networks:
+  agy-hub-net:
+    driver: bridge
+  # NPM Docker 네트워크에 직접 붙이려면 아래 주석을 해제하고 네트워크 이름을 맞추세요:
+  # npm-net:
+  #   external: true
+  #   name: nginx-proxy-manager_default

@@ -1,0 +1,33 @@
+# Secrets & environment
+.env
+.env.local
+.env.*.local
+worker/.env.*
+worker/env.*
+!worker/.env.worker.example
+!worker/.env.host-ops.example
+
+# Local screenshots / scratch
+screenshots/
+
+# Runtime data
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+npm-debug.log*
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/

@@ -1,0 +1,290 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    /* Surfaces & Text (Light Mode Only) */
+    --bg-canvas: #f6f7f9;
+    --bg-surface: #ffffff;
+    --bg-subtle: #f8fafc;
+    --border-default: rgba(226, 232, 240, 0.85);
+    --border-strong: #cbd5e1;
+    --ink-primary: #0f172a;
+    --ink-secondary: #475569;
+    --ink-muted: #94a3b8;
+    --accent-primary: #0f172a;
+    --focus-ring: rgba(15, 23, 42, 0.06);
+
+    /* Radii */
+    --radius-badge: 0.375rem;
+    --radius-control: 0.75rem;
+    --radius-card: 1rem;
+    --radius-modal: 1.5rem;
+
+    /* Typography Scale */
+    --fs-2xs: 0.625rem;
+    --fs-caption: 0.6875rem;
+    --fs-body-sm: 0.8125rem;
+    --fs-body-read: 0.90625rem;
+    --fs-page-title: 1.375rem;
+
+    /* Shadows */
+    --shadow-btn-primary: 0 1px 2px rgba(15, 23, 42, 0.18);
+    --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 12px -2px rgba(15, 23, 42, 0.03);
+    --shadow-card-hover: 0 2px 6px rgba(15, 23, 42, 0.06), 0 12px 24px -6px rgba(15, 23, 42, 0.06);
+    --shadow-elevated: 0 10px 30px -10px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.05);
+
+    /* Spacing */
+    --card-padding: 1.25rem;
+    --section-gap: 1.5rem;
+  }
+
+  html {
+    color-scheme: light only;
+    overscroll-behavior-y: contain;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  html,
+  body,
+  #root {
+    min-height: 100%;
+    min-height: 100dvh;
+    background-color: var(--bg-canvas);
+    color: var(--ink-primary);
+  }
+
+  h1,
+  h2,
+  h3,
+  h4,
+  button,
+  label {
+    word-break: keep-all;
+  }
+
+  button {
+    -webkit-tap-highlight-color: transparent;
+  }
+}
+
+@layer components {
+  .ui-card {
+    @apply rounded-card border border-slate-200/80 bg-surface shadow-card;
+  }
+
+  .ui-input {
+    scroll-margin-bottom: 8rem;
+    @apply rounded-control border border-slate-200/90 bg-surface text-slate-900 placeholder:text-slate-400 transition focus:border-slate-400 focus:outline-none focus:ring-4 focus:ring-slate-900/[0.06] disabled:cursor-not-allowed disabled:opacity-55;
+  }
+
+  .ui-page-title {
+    @apply text-page-title font-bold text-slate-900 sm:text-2xl;
+  }
+
+  .ui-section-title {
+    @apply text-sm font-semibold tracking-[-0.01em] text-slate-900;
+  }
+
+  /* Markdown briefing renderer typography & visual hierarchy */
+  .markdown-body {
+    font-size: 15.5px;
+    line-height: 1.74;
+    word-break: keep-all;
+    color: #1e293b;
+  }
+
+  .markdown-body strong,
+  .markdown-body b {
+    font-weight: 700;
+    color: #0f172a;
+  }
+
+  .markdown-body > :first-child {
+    margin-top: 0;
+  }
+
+  .markdown-body > :last-child {
+    margin-bottom: 0;
+  }
+
+  .markdown-body p {
+    margin: 0 0 12px 0;
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+  }
+
+  .markdown-body ul,
+  .markdown-body ol {
+    margin: 8px 0 14px 0;
+    padding-left: 1.35em;
+  }
+
+  .markdown-body ul {
+    list-style-type: disc;
+  }
+
+  .markdown-body ol {
+    list-style-type: decimal;
+  }
+
+  .markdown-body li {
+    margin-bottom: 6px;
+    line-height: 1.68;
+  }
+
+  .markdown-body li::marker {
+    color: #64748b;
+  }
+
+  .markdown-body li > p {
+    margin-bottom: 4px;
+  }
+
+  .markdown-body h1 {
+    font-size: 21px;
+    font-weight: 800;
+    line-height: 1.35;
+    letter-spacing: -0.02em;
+    color: #0f172a;
+    margin: 0 0 14px 0;
+    padding-bottom: 8px;
+    border-bottom: 1.5px solid #cbd5e1;
+  }
+
+  .markdown-body h2 {
+    font-size: 13px;
+    font-weight: 800;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: #1d4ed8;
+    background: rgba(37, 99, 235, 0.07);
+    margin: 26px 0 12px 0;
+    padding: 6px 10px;
+    border-radius: 6px;
+    border-left: 3px solid #2563eb;
+    border-bottom: 1.5px solid rgba(37, 99, 235, 0.22);
+  }
+
+  .markdown-body h3 {
+    font-size: 18px;
+    font-weight: 800;
+    line-height: 1.4;
+    letter-spacing: -0.02em;
+    color: #0f172a;
+    margin: 22px 0 8px 0;
+  }
+
+  .markdown-body hr {
+    border: none;
+    border-top: 1.5px solid #cbd5e1;
+    margin: 22px 0;
+  }
+
+  .markdown-body blockquote {
+    margin: 12px 0 14px 0;
+    padding: 12px 15px;
+    border-radius: 8px;
+    background: #f1f5f9;
+    border-left: 4px solid #2563eb;
+    color: #1e293b;
+  }
+
+  .markdown-body blockquote p:last-child {
+    margin-bottom: 0;
+  }
+
+  .markdown-body :not(pre) > code {
+    padding: 2px 7px;
+    border-radius: 4px;
+    font-size: 12px;
+    font-weight: 700;
+    background: #e2e8f0;
+    color: #0f172a;
+    border: 1px solid #cbd5e1;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+
+  .markdown-body a {
+    color: #1d4ed8;
+    text-decoration: none;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+
+  .markdown-body a:hover {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .markdown-body .md-table-wrap {
+    overflow-x: auto;
+    margin: 12px 0 16px 0;
+    border-radius: 8px;
+    border: 1px solid #cbd5e1;
+    background: #ffffff;
+  }
+
+  .markdown-body table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 0;
+    font-size: 13.5px;
+  }
+
+  .markdown-body th {
+    background: #e2e8f0;
+    color: #0f172a;
+    font-weight: 700;
+    text-align: left;
+    padding: 9px 11px;
+    border-bottom: 1.5px solid #94a3b8;
+    white-space: nowrap;
+  }
+
+  .markdown-body td {
+    padding: 9px 11px;
+    border-bottom: 1px solid #e2e8f0;
+    vertical-align: top;
+    color: #0f172a;
+  }
+
+  .markdown-body tbody tr:nth-child(even) {
+    background: #f8fafc;
+  }
+
+  .markdown-body tbody tr:last-child td {
+    border-bottom: none;
+  }
+}
+
+/* Sleek thin scrollbars for desktop panels & code blocks */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background-color: rgba(100, 116, 139, 0.28);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(100, 116, 139, 0.45);
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}

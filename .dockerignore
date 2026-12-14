@@ -1,0 +1,11 @@
+.git
+.gitignore
+.env
+.env.*
+data/
+frontend/node_modules/
+frontend/dist/
+backend/__pycache__/
+backend/**/__pycache__/
+backend/.venv/
+*.md

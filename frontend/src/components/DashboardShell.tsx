@@ -1,0 +1,1249 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Command,
+  FolderOpen,
+  Gauge,
+  Inbox,
+  Lock,
+  RefreshCw,
+  Search,
+  Settings,
+  ShieldCheck,
+  Terminal,
+  WifiOff,
+  X,
+} from "lucide-react";
+import {
+  ApiError,
+  DashboardSummary,
+  getDashboardSummary,
+  lockSession,
+} from "../lib/api";
+import { registerServiceWorker } from "../lib/push";
+import { AgyConsoleView } from "./AgyConsoleView";
+import { ArtifactsView } from "./ArtifactsView";
+import { CommandItem, CommandPalette } from "./CommandPalette";
+import { FeedView } from "./FeedView";
+import { SettingsSection, SettingsView, SidebarCountMode } from "./SettingsView";
+import { UsageView } from "./UsageView";
+import { FloatingToast, Toast } from "./ui";
+
+interface DashboardShellProps {
+  onLocked: () => void;
+}
+
+type ActiveTab = "feed" | "agy" | "usage" | "artifacts" | "settings";
+
+const TAB_LABELS: Record<ActiveTab, string> = {
+  feed: "알림함",
+  agy: "Agy 콘솔",
+  usage: "사용량",
+  artifacts: "파일함",
+  settings: "설정",
+};
+
+export function DashboardShell({ onLocked }: DashboardShellProps) {
+  const [activeTab, setActiveTab] = useState<ActiveTab>("feed");
+  const [selectedTopic, setSelectedTopic] = useState("all");
+  const [globalSearch, setGlobalSearch] = useState("");
+  const [summary, setSummary] = useState<DashboardSummary | null>(null);
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== "undefined" ? navigator.onLine : true
+  );
+  const [sseConnected, setSseConnected] = useState(false);
+  const [sseDisconnectedBanner, setSseDisconnectedBanner] = useState(false);
+  const [sseNonce, setSseNonce] = useState(0);
+  const [locking, setLocking] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [feedSignal, setFeedSignal] = useState(0);
+  const [feedResetSignal, setFeedResetSignal] = useState(0);
+  const [agySignal, setAgySignal] = useState(0);
+  const [artifactsSignal, setArtifactsSignal] = useState(0);
+  const [settingsSignal, setSettingsSignal] = useState(0);
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>("general");
+  const [sidebarCountMode, setSidebarCountMode] = useState<SidebarCountMode>(() => {
+    try {
+      return window.localStorage.getItem("agy_hub_sidebar_count_mode") === "total"
+        ? "total"
+        : "unread";
+    } catch {
+      return "unread";
+    }
+  });
+  const [initialMessageId, setInitialMessageId] = useState<number | null>(null);
+  const [pendingAgyContinue, setPendingAgyContinue] = useState<{
+    worker: string;
+    conversationId: string;
+  } | null>(null);
+  const [toast, setToast] = useState<FloatingToast | null>(null);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [keyboardOpen, setKeyboardOpen] = useState(false);
+
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const refreshTimerRef = useRef<number | null>(null);
+  const esRef = useRef<EventSource | null>(null);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const reconnectAttemptRef = useRef(0);
+  const summarySeqRef = useRef(0);
+  const lockingRef = useRef(false);
+  const activeTabRef = useRef<ActiveTab>(activeTab);
+
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
+
+  // Hide mobile fixed bottom nav when virtual keyboard is open (iOS Safari / Android)
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const update = () => {
+      const activeTag = document.activeElement?.tagName;
+      const isInputFocused =
+        activeTag === "INPUT" || activeTag === "TEXTAREA" || activeTag === "SELECT";
+      const heightDiff = window.innerHeight - vv.height;
+      setKeyboardOpen(isInputFocused && heightDiff > 150);
+    };
+    vv.addEventListener("resize", update);
+    window.addEventListener("focusin", update);
+    window.addEventListener("focusout", update);
+    return () => {
+      vv.removeEventListener("resize", update);
+      window.removeEventListener("focusin", update);
+      window.removeEventListener("focusout", update);
+    };
+  }, []);
+
+  const showToast = useCallback((next: Omit<FloatingToast, "id">) => {
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    setToast({ ...next, id: Date.now() });
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+    }, 4500);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      if (refreshTimerRef.current) {
+        window.clearTimeout(refreshTimerRef.current);
+      }
+      if (reconnectTimerRef.current) {
+        window.clearTimeout(reconnectTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isOnline) {
+      setSseDisconnectedBanner(true);
+      return;
+    }
+    if (sseConnected) {
+      setSseDisconnectedBanner(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setSseDisconnectedBanner(true);
+    }, 5000);
+    return () => window.clearTimeout(timer);
+  }, [isOnline, sseConnected]);
+
+  const notifyFeed = useCallback(
+    (title: string, subtitle: string, variant: "success" | "error" = "success") => {
+      showToast({ title, subtitle, targetTab: "feed", variant });
+    },
+    [showToast]
+  );
+
+  const notifyAgy = useCallback(
+    (title: string, subtitle: string, variant: "success" | "error" = "success") => {
+      showToast({ title, subtitle, targetTab: "agy", variant });
+    },
+    [showToast]
+  );
+
+  const notifyArtifacts = useCallback(
+    (title: string, subtitle: string, variant: "success" | "error" = "success") => {
+      showToast({ title, subtitle, targetTab: "artifacts", variant });
+    },
+    [showToast]
+  );
+
+  const notifySettings = useCallback(
+    (title: string, subtitle: string, variant: "success" | "error" = "success") => {
+      showToast({ title, subtitle, targetTab: "settings", variant });
+    },
+    [showToast]
+  );
+
+  const handleContinueInAgy = useCallback((worker: string, conversationId: string) => {
+    setPendingAgyContinue({ worker, conversationId });
+    setActiveTab("agy");
+  }, []);
+
+  const handlePendingAgyContinueConsumed = useCallback(() => {
+    setPendingAgyContinue(null);
+    const url = new URL(window.location.href);
+    if (url.searchParams.has("worker") || url.searchParams.has("conv")) {
+      url.searchParams.delete("worker");
+      url.searchParams.delete("conv");
+      url.searchParams.delete("tab");
+      window.history.replaceState({}, "", url.pathname + url.search);
+    }
+  }, []);
+
+  const loadSummary = useCallback(async () => {
+    const seq = ++summarySeqRef.current;
+    try {
+      const res = await getDashboardSummary();
+      if (seq === summarySeqRef.current) {
+        setSummary(res);
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onLocked();
+      }
+    }
+  }, [onLocked]);
+
+  const handleTopicsChanged = useCallback(() => {
+    void loadSummary();
+  }, [loadSummary]);
+
+  const handleInitialMessageConsumed = useCallback(() => {
+    setInitialMessageId(null);
+    const url = new URL(window.location.href);
+    if (url.searchParams.has("msg")) {
+      url.searchParams.delete("msg");
+      window.history.replaceState({}, "", url.pathname + url.search);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSummary();
+    void registerServiceWorker().catch(() => {});
+
+    const params = new URLSearchParams(window.location.search);
+    const msgParam = params.get("msg");
+    const tabParam = params.get("tab");
+    const workerParam = params.get("worker");
+    const convParam = params.get("conv");
+    if (msgParam && /^\d+$/.test(msgParam)) {
+      setActiveTab("feed");
+      setInitialMessageId(Number(msgParam));
+    } else if (tabParam === "agy" || tabParam === "usage" || tabParam === "artifacts" || tabParam === "settings") {
+      setActiveTab(tabParam);
+      if (tabParam === "settings" && params.get("section") === "security") {
+        setSettingsSection("security");
+      }
+      if (tabParam === "agy" && (workerParam || convParam)) {
+        setPendingAgyContinue({
+          worker: workerParam || "",
+          conversationId: convParam || "",
+        });
+      }
+    }
+  }, [loadSummary]);
+
+  // '/' shortcut focuses the top command/search bar
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "/" || e.metaKey || e.ctrlKey || e.altKey) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      e.preventDefault();
+      searchInputRef.current?.focus();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  // Persistent SSE stream for real-time feed, Agy updates, and floating toast
+  useEffect(() => {
+    if (!isOnline) {
+      setSseConnected(false);
+      return;
+    }
+
+    const es = new EventSource("/api/events");
+    esRef.current = es;
+
+    es.addEventListener("connected", () => {
+      setSseConnected(true);
+      reconnectAttemptRef.current = 0;
+      if (reconnectTimerRef.current) {
+        window.clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+    });
+
+    es.onerror = () => {
+      setSseConnected(false);
+      void loadSummary();
+      if (
+        es.readyState === EventSource.CLOSED &&
+        (typeof navigator === "undefined" || navigator.onLine) &&
+        reconnectTimerRef.current === null
+      ) {
+        const delay = Math.min(30_000, 2000 * Math.pow(2, reconnectAttemptRef.current));
+        reconnectAttemptRef.current += 1;
+        reconnectTimerRef.current = window.setTimeout(() => {
+          reconnectTimerRef.current = null;
+          setSseNonce((n) => n + 1);
+        }, delay);
+      }
+    };
+
+    const onMessageCreated = (ev: MessageEvent) => {
+      setFeedSignal((n) => n + 1);
+      void loadSummary();
+      try {
+        const msg = JSON.parse(ev.data) as {
+          id?: number;
+          title?: string;
+          topic_name?: string;
+        };
+        if (msg.title) {
+          showToast({
+            title: msg.title,
+            subtitle: `${msg.topic_name ?? "새 푸시"} · 방금 도착`,
+            targetTab: "feed",
+            messageId: msg.id,
+          });
+        }
+      } catch {
+        // Ignore malformed toast payload
+      }
+    };
+
+    const onFeedEvent = () => {
+      setFeedSignal((n) => n + 1);
+      void loadSummary();
+    };
+
+    const onAgyEvent = (ev: MessageEvent) => {
+      setAgySignal((n) => n + 1);
+      void loadSummary();
+      try {
+        const job = JSON.parse(ev.data) as { status?: string; target_worker?: string };
+        if (job.status === "done") {
+          showToast({
+            title: "Agy 작업이 완료되었습니다",
+            subtitle: `${job.target_worker ?? "agy"} · 결과를 확인하세요`,
+            targetTab: "agy",
+          });
+        }
+      } catch {
+        // Ignore
+      }
+    };
+
+    es.addEventListener("message.created", onMessageCreated as EventListener);
+    es.addEventListener("message.updated", onFeedEvent);
+    es.addEventListener("message.deleted", onFeedEvent);
+    es.addEventListener("messages.marked_read", onFeedEvent);
+    es.addEventListener("topic.created", onFeedEvent);
+    es.addEventListener("topic.updated", onFeedEvent);
+    es.addEventListener("topic.deleted", onFeedEvent);
+
+    es.addEventListener("agy.job.created", onAgyEvent as EventListener);
+    es.addEventListener("agy.job.updated", onAgyEvent as EventListener);
+    es.addEventListener("agy.job.deleted", onAgyEvent as EventListener);
+
+    return () => {
+      es.close();
+      if (esRef.current === es) {
+        esRef.current = null;
+      }
+      if (reconnectTimerRef.current) {
+        window.clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+    };
+  }, [isOnline, loadSummary, showToast, sseNonce]);
+
+  // Service Worker message bridge for zero-reload push updates & notification clicks
+  useEffect(() => {
+    if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return;
+    const onSwMessage = (event: MessageEvent) => {
+      const msg = event.data as
+        | { type?: string; url?: string; messageId?: number | string | null }
+        | undefined;
+      if (!msg || !msg.type) return;
+
+      if (msg.type === "PUSH_RECEIVED" || msg.type === "MESSAGE_MARKED_READ") {
+        setFeedSignal((n) => n + 1);
+        void loadSummary();
+        return;
+      }
+
+      if (msg.type === "NOTIFICATION_CLICK") {
+        setFeedSignal((n) => n + 1);
+        void loadSummary();
+        const rawId = msg.messageId;
+        if (rawId !== null && rawId !== undefined && /^\d+$/.test(String(rawId))) {
+          setActiveTab("feed");
+          setInitialMessageId(Number(rawId));
+          return;
+        }
+        if (typeof msg.url === "string" && msg.url) {
+          try {
+            const parsed = new URL(msg.url, window.location.origin);
+            const msgParam = parsed.searchParams.get("msg");
+            const tabParam = parsed.searchParams.get("tab");
+            const workerParam = parsed.searchParams.get("worker");
+            const convParam = parsed.searchParams.get("conv");
+            if (msgParam && /^\d+$/.test(msgParam)) {
+              setActiveTab("feed");
+              setInitialMessageId(Number(msgParam));
+            } else if (tabParam === "agy") {
+              setActiveTab("agy");
+              if (workerParam || convParam) {
+                setPendingAgyContinue({
+                  worker: workerParam || "",
+                  conversationId: convParam || "",
+                });
+              }
+            } else if (tabParam === "artifacts" || tabParam === "settings") {
+              setActiveTab(tabParam);
+            }
+          } catch {
+            // Ignore invalid URL
+          }
+        }
+      }
+    };
+    navigator.serviceWorker.addEventListener("message", onSwMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener("message", onSwMessage);
+    };
+  }, [loadSummary]);
+
+  const handleLock = useCallback(async () => {
+    if (lockingRef.current) return;
+    lockingRef.current = true;
+    setLocking(true);
+    try {
+      await lockSession();
+    } catch {
+      // Ignore lock error and force local lock screen transition
+    } finally {
+      lockingRef.current = false;
+      setLocking(false);
+      onLocked();
+    }
+  }, [onLocked]);
+
+  const handleGlobalRefresh = useCallback(() => {
+    if (refreshTimerRef.current) {
+      window.clearTimeout(refreshTimerRef.current);
+    }
+    setRefreshing(true);
+    void loadSummary();
+    setFeedSignal((n) => n + 1);
+    setAgySignal((n) => n + 1);
+    setArtifactsSignal((n) => n + 1);
+    setSettingsSignal((n) => n + 1);
+    refreshTimerRef.current = window.setTimeout(() => {
+      setRefreshing(false);
+      refreshTimerRef.current = null;
+    }, 600);
+  }, [loadSummary]);
+
+  const handleTabSelect = useCallback(
+    (tab: ActiveTab) => {
+      if (tab === activeTab) {
+        window.scrollTo({ top: 0, behavior: "smooth" });
+        if (tab === "feed") {
+          setFeedResetSignal((n) => n + 1);
+        } else if (tab === "settings" && settingsSection === "security") {
+          setSettingsSection("general");
+        }
+        return;
+      }
+      setActiveTab(tab);
+      if (tab === "settings") {
+        setSettingsSection("general");
+      }
+    },
+    [activeTab, settingsSection]
+  );
+
+  // Network online/offline and tab visibility recovery for PWA / mobile sleep
+  useEffect(() => {
+    const onOffline = () => {
+      setIsOnline(false);
+      setSseConnected(false);
+      setSseDisconnectedBanner(true);
+      if (reconnectTimerRef.current) {
+        window.clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+    };
+
+    const onOnline = () => {
+      setIsOnline(true);
+      reconnectAttemptRef.current = 0;
+      setSseNonce((n) => n + 1);
+      handleGlobalRefresh();
+      showToast({
+        title: "네트워크 복구됨",
+        subtitle: "실시간 연결과 데이터를 다시 동기화합니다.",
+        targetTab: activeTabRef.current,
+      });
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== "visible") return;
+      if (typeof navigator !== "undefined" && !navigator.onLine) return;
+      void loadSummary();
+      setFeedSignal((n) => n + 1);
+      setAgySignal((n) => n + 1);
+      if (!esRef.current || esRef.current.readyState !== EventSource.OPEN) {
+        reconnectAttemptRef.current = 0;
+        setSseNonce((n) => n + 1);
+      }
+    };
+
+    window.addEventListener("offline", onOffline);
+    window.addEventListener("online", onOnline);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("offline", onOffline);
+      window.removeEventListener("online", onOnline);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [handleGlobalRefresh, loadSummary, showToast]);
+
+  // Ctrl/Cmd + K opens the global command palette (works even while typing)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((open) => !open);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const paletteItems = useMemo<CommandItem[]>(() => {
+    const goFeedTopic = (slug: string) => {
+      setSelectedTopic(slug);
+      setGlobalSearch("");
+      setActiveTab("feed");
+      setFeedResetSignal((n) => n + 1);
+    };
+    const items: CommandItem[] = [
+      {
+        id: "nav-feed",
+        group: "이동",
+        label: "알림함",
+        hint: "탭",
+        keywords: "feed inbox 알림",
+        icon: <Inbox className="h-4 w-4" />,
+        run: () => goFeedTopic("all"),
+      },
+      {
+        id: "nav-agy",
+        group: "이동",
+        label: "Agy 콘솔",
+        hint: "탭",
+        keywords: "agy console terminal 명령",
+        icon: <Terminal className="h-4 w-4" />,
+        run: () => setActiveTab("agy"),
+      },
+      {
+        id: "nav-usage",
+        group: "이동",
+        label: "사용량",
+        hint: "탭",
+        keywords: "usage quota limit 잔여 한도 사용량 리셋",
+        icon: <Gauge className="h-4 w-4" />,
+        run: () => setActiveTab("usage"),
+      },
+      {
+        id: "nav-artifacts",
+        group: "이동",
+        label: "파일함",
+        hint: "탭",
+        keywords: "files artifacts 아티팩트",
+        icon: <FolderOpen className="h-4 w-4" />,
+        run: () => setActiveTab("artifacts"),
+      },
+      {
+        id: "nav-settings",
+        group: "이동",
+        label: "설정",
+        hint: "탭",
+        keywords: "settings 알림 규칙 push",
+        icon: <Settings className="h-4 w-4" />,
+        run: () => {
+          setActiveTab("settings");
+          setSettingsSection("general");
+        },
+      },
+      {
+        id: "nav-security",
+        group: "이동",
+        label: "설정 › 보안 (PIN·API 키)",
+        keywords: "security pin api key 비밀번호 키 로그",
+        icon: <ShieldCheck className="h-4 w-4" />,
+        run: () => {
+          setActiveTab("settings");
+          setSettingsSection("security");
+        },
+      },
+      ...(summary?.topics ?? []).map<CommandItem>((t) => ({
+        id: `topic-${t.slug}`,
+        group: "토픽",
+        label: t.name,
+        hint: t.unread_count > 0 ? `안 읽음 ${t.unread_count}` : t.slug,
+        keywords: `topic ${t.slug}`,
+        icon: (
+          <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: t.color }} />
+        ),
+        run: () => goFeedTopic(t.slug),
+      })),
+      {
+        id: "act-refresh",
+        group: "작업",
+        label: "전체 새로고침",
+        keywords: "refresh reload 동기화",
+        icon: <RefreshCw className="h-4 w-4" />,
+        run: () => handleGlobalRefresh(),
+      },
+      {
+        id: "act-lock",
+        group: "작업",
+        label: "지금 잠금",
+        keywords: "lock 로그아웃 logout",
+        icon: <Lock className="h-4 w-4" />,
+        run: () => void handleLock(),
+      },
+    ];
+    return items;
+  }, [summary?.topics, handleGlobalRefresh, handleLock]);
+
+  const buildPaletteQueryItem = useCallback(
+    (query: string): CommandItem => ({
+      id: "search-feed",
+      group: "검색",
+      label: `알림에서 "${query}" 검색`,
+      hint: "Enter",
+      icon: <Search className="h-4 w-4" />,
+      run: () => {
+        setSelectedTopic("all");
+        setGlobalSearch(query);
+        setActiveTab("feed");
+        setFeedResetSignal((n) => n + 1);
+      },
+    }),
+    []
+  );
+
+  const handleSidebarCountModeChange = useCallback((next: SidebarCountMode) => {
+    setSidebarCountMode(next);
+    try {
+      window.localStorage.setItem("agy_hub_sidebar_count_mode", next);
+    } catch {
+      // Ignore storage restrictions
+    }
+  }, []);
+
+  const unreadTotal = summary?.stats.unread_messages ?? 0;
+  const totalMessages = summary?.stats.total_messages ?? 0;
+  const sidebarFeedBadge = sidebarCountMode === "total" ? totalMessages : unreadTotal;
+  const activeAgyJobs = summary?.stats.active_agy_jobs ?? 0;
+
+  useEffect(() => {
+    const appName = summary?.app_name ?? "Agy Hub";
+    document.title = unreadTotal > 0 ? `(${unreadTotal}) ${appName}` : appName;
+
+    const nav = navigator as Navigator & {
+      setAppBadge?: (contents?: number) => Promise<void>;
+      clearAppBadge?: () => Promise<void>;
+    };
+    if (unreadTotal > 0 && typeof nav.setAppBadge === "function") {
+      void nav.setAppBadge(unreadTotal).catch(() => {});
+    } else if (unreadTotal === 0 && typeof nav.clearAppBadge === "function") {
+      void nav.clearAppBadge().catch(() => {});
+    }
+  }, [unreadTotal, summary?.app_name]);
+
+  return (
+    <div className="flex min-h-[100dvh] bg-canvas text-slate-900">
+      <Toast
+        toast={toast}
+        onSelect={(item) => {
+          setActiveTab(item.targetTab);
+          if (item.messageId) setInitialMessageId(item.messageId);
+          setToast(null);
+        }}
+        onDismiss={() => setToast(null)}
+      />
+
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        items={paletteItems}
+        buildQueryItem={buildPaletteQueryItem}
+      />
+
+      {/* Left Fixed Light Sidebar (Desktop md+) */}
+      <aside className="hidden w-64 shrink-0 flex-col justify-between border-r border-slate-200/80 bg-white/90 backdrop-blur-md md:sticky md:top-0 md:flex md:h-[100dvh]">
+        <div className="flex flex-col overflow-y-auto p-4">
+          {/* Brand Header + Quick Refresh */}
+          <div className="mb-4 flex items-center justify-between gap-2 px-1">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-slate-900 text-xs font-bold text-white shadow-sm ring-2 ring-slate-900/5">
+                A
+              </div>
+              <span className="truncate text-[14.5px] font-bold tracking-[-0.02em] text-slate-900">
+                {summary?.app_name ?? "Agy Hub"}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  !isOnline
+                    ? "bg-rose-500 ring-4 ring-rose-500/15"
+                    : sseConnected
+                    ? "bg-emerald-500 ring-4 ring-emerald-500/15"
+                    : "bg-amber-400"
+                }`}
+                title={
+                  !isOnline
+                    ? "오프라인"
+                    : sseConnected
+                    ? "실시간 SSE 연결됨"
+                    : "재연결 중"
+                }
+              />
+              <button
+                type="button"
+                onClick={() => setPaletteOpen(true)}
+                className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-slate-900"
+                title="명령 팔레트 (Ctrl+K)"
+                aria-label="명령 팔레트 열기"
+              >
+                <Command className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={refreshing}
+                onClick={handleGlobalRefresh}
+                className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
+                title="전체 새로고침"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
+              </button>
+            </div>
+          </div>
+
+          {/* Sidebar Feed Search ('/' shortcut) */}
+          <div className="relative mb-5">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+            <input
+              ref={searchInputRef}
+              type="text"
+              value={globalSearch}
+              onChange={(e) => {
+                setGlobalSearch(e.target.value);
+                if (activeTab !== "feed") setActiveTab("feed");
+              }}
+              placeholder="알림 검색 ('/')"
+              className="ui-input h-9 w-full bg-slate-50/70 pl-8 pr-8 text-xs focus:bg-white"
+            />
+            {globalSearch ? (
+              <button
+                type="button"
+                onClick={() => setGlobalSearch("")}
+                className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-slate-400 hover:text-slate-700"
+                title="검색어 지우기"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            ) : (
+              <kbd className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 rounded border border-slate-200 bg-surface px-1.5 py-0.5 font-mono text-2xs text-slate-400 shadow-sm">
+                /
+              </kbd>
+            )}
+          </div>
+
+          {/* Menu */}
+          <p className="mb-2 px-2.5 text-2xs font-semibold uppercase tracking-[0.08em] text-slate-400">
+            메뉴
+          </p>
+          <nav className="flex flex-col gap-1" aria-label="주 메뉴">
+            <button
+              type="button"
+              onClick={() => setActiveTab("feed")}
+              className={`flex items-center justify-between rounded-control px-3 py-2 text-body-sm transition ${
+                activeTab === "feed"
+                  ? "bg-slate-900/[0.06] font-semibold text-slate-900"
+                  : "font-medium text-slate-600 hover:bg-slate-100/80 hover:text-slate-900"
+              }`}
+            >
+              <span className="flex items-center gap-2.5">
+                <Inbox
+                  className={`h-4 w-4 ${
+                    activeTab === "feed" ? "text-slate-900" : "text-slate-400"
+                  }`}
+                />
+                알림함
+              </span>
+              {sidebarFeedBadge > 0 && (
+                <span className="rounded-full bg-slate-900 px-2 py-0.5 font-mono text-2xs font-semibold tabular-nums text-white">
+                  {sidebarFeedBadge}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab("agy")}
+              className={`flex items-center justify-between rounded-control px-3 py-2 text-body-sm transition ${
+                activeTab === "agy"
+                  ? "bg-slate-900/[0.06] font-semibold text-slate-900"
+                  : "font-medium text-slate-600 hover:bg-slate-100/80 hover:text-slate-900"
+              }`}
+            >
+              <span className="flex items-center gap-2.5">
+                <Terminal
+                  className={`h-4 w-4 ${
+                    activeTab === "agy" ? "text-slate-900" : "text-slate-400"
+                  }`}
+                />
+                Agy 콘솔
+              </span>
+              {activeAgyJobs > 0 && (
+                <span className="rounded-full bg-sky-100 px-2 py-0.5 font-mono text-2xs font-semibold tabular-nums text-sky-700">
+                  {activeAgyJobs}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab("usage")}
+              className={`flex items-center gap-2.5 rounded-control px-3 py-2 text-body-sm transition ${
+                activeTab === "usage"
+                  ? "bg-slate-900/[0.06] font-semibold text-slate-900"
+                  : "font-medium text-slate-600 hover:bg-slate-100/80 hover:text-slate-900"
+              }`}
+            >
+              <Gauge
+                className={`h-4 w-4 ${
+                  activeTab === "usage" ? "text-slate-900" : "text-slate-400"
+                }`}
+              />
+              사용량
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab("artifacts")}
+              className={`flex items-center gap-2.5 rounded-control px-3 py-2 text-body-sm transition ${
+                activeTab === "artifacts"
+                  ? "bg-slate-900/[0.06] font-semibold text-slate-900"
+                  : "font-medium text-slate-600 hover:bg-slate-100/80 hover:text-slate-900"
+              }`}
+            >
+              <FolderOpen
+                className={`h-4 w-4 ${
+                  activeTab === "artifacts" ? "text-slate-900" : "text-slate-400"
+                }`}
+              />
+              파일함
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab("settings");
+                setSettingsSection("general");
+              }}
+              className={`flex items-center gap-2.5 rounded-control px-3 py-2 text-body-sm transition ${
+                activeTab === "settings" && settingsSection === "general"
+                  ? "bg-slate-900/[0.06] font-semibold text-slate-900"
+                  : activeTab === "settings"
+                  ? "font-semibold text-slate-900 hover:bg-slate-100/80"
+                  : "font-medium text-slate-600 hover:bg-slate-100/80 hover:text-slate-900"
+              }`}
+            >
+              <Settings
+                className={`h-4 w-4 ${
+                  activeTab === "settings" ? "text-slate-900" : "text-slate-400"
+                }`}
+              />
+              설정
+            </button>
+
+            {activeTab === "settings" && (
+              <div className="ml-4 mt-0.5 border-l border-slate-200 pl-2.5">
+                <button
+                  type="button"
+                  onClick={() => setSettingsSection("security")}
+                  className={`flex w-full items-center gap-2 rounded-control px-2.5 py-1.5 text-xs transition ${
+                    settingsSection === "security"
+                      ? "bg-slate-900/[0.06] font-semibold text-slate-900"
+                      : "font-medium text-slate-600 hover:bg-slate-100/80 hover:text-slate-900"
+                  }`}
+                >
+                  <ShieldCheck
+                    className={`h-3.5 w-3.5 ${
+                      settingsSection === "security" ? "text-slate-900" : "text-slate-400"
+                    }`}
+                  />
+                  보안
+                </button>
+              </div>
+            )}
+          </nav>
+
+          {/* Push Topics shown only when in Feed tab (clean IA) */}
+          {summary && activeTab === "feed" && (
+            <div className="mt-6">
+              <p className="mb-1.5 px-2.5 text-2xs font-semibold uppercase tracking-[0.08em] text-slate-400">
+                토픽
+              </p>
+              <div className="space-y-0.5">
+                <button
+                  type="button"
+                  onClick={() => setSelectedTopic("all")}
+                  className={`flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-xs transition ${
+                    selectedTopic === "all"
+                      ? "bg-slate-900/[0.06] font-semibold text-slate-900"
+                      : "font-medium text-slate-600 hover:bg-slate-100/80 hover:text-slate-900"
+                  }`}
+                >
+                  <span>전체 알림</span>
+                  <span className="font-mono text-caption tabular-nums text-slate-400">
+                    {sidebarFeedBadge}
+                  </span>
+                </button>
+                {summary.topics.map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setSelectedTopic(t.slug)}
+                    className={`flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-xs transition ${
+                      selectedTopic === t.slug
+                        ? "bg-slate-900/[0.06] font-semibold text-slate-900"
+                        : "font-medium text-slate-600 hover:bg-slate-100/80 hover:text-slate-900"
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 truncate">
+                      <span
+                        className="h-2 w-2 shrink-0 rounded-full"
+                        style={{ backgroundColor: t.color }}
+                      />
+                      <span className="truncate">{t.name}</span>
+                    </span>
+                    <span className="font-mono text-caption tabular-nums text-slate-400">
+                      {sidebarCountMode === "total" ? t.total_count : t.unread_count}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Bottom Workspace Status Footer + Lock Action */}
+        <div className="space-y-2 border-t border-slate-200/80 p-3.5">
+          <div className="rounded-xl border border-slate-200/80 bg-slate-50/80 px-3 py-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <p className="truncate text-xs font-semibold text-slate-800">
+                {summary ? `OCI ${summary.arch}` : "연결 중..."}
+              </p>
+              <span
+                className={`inline-flex items-center gap-1 text-[10px] font-semibold ${
+                  !isOnline
+                    ? "text-rose-600"
+                    : sseConnected
+                    ? "text-emerald-600"
+                    : "text-amber-600"
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    !isOnline
+                      ? "bg-rose-500"
+                      : sseConnected
+                      ? "bg-emerald-500"
+                      : "bg-amber-400"
+                  }`}
+                />
+                {!isOnline ? "오프라인" : sseConnected ? "실시간" : "재연결 중"}
+              </span>
+            </div>
+            <p className="mt-1 truncate text-caption tabular-nums text-slate-500">
+              {summary
+                ? `푸시 ${summary.stats.total_messages} · 기기 ${summary.stats.push_devices} · 키 ${summary.stats.active_api_keys}`
+                : "Asia/Seoul"}
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={locking}
+            onClick={() => void handleLock()}
+            className="flex h-9 w-full items-center justify-center gap-1.5 rounded-control border border-slate-200/90 bg-surface text-xs font-medium text-slate-700 shadow-sm transition hover:border-rose-300 hover:bg-rose-50 hover:text-rose-700 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <Lock className="h-3.5 w-3.5" />
+            {locking ? "잠금 중..." : "화면 잠금"}
+          </button>
+        </div>
+      </aside>
+
+      {/* Right Main Column */}
+      <div className="flex min-w-0 flex-1 flex-col pb-[calc(4.5rem+env(safe-area-inset-bottom))] md:pb-0">
+        {/* Compact Mobile-Only Utility Bar with Safe Area Top */}
+        <header className="sticky top-0 z-20 border-b border-slate-200/80 bg-white/90 pt-[env(safe-area-inset-top)] backdrop-blur-md md:hidden">
+          <div className="flex h-12 items-center justify-between gap-2 px-4">
+            <div className="flex min-w-0 items-center gap-2 text-xs">
+              <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-slate-900 text-caption font-bold text-white shadow-sm">
+                A
+              </div>
+              <span className="truncate text-body-sm font-bold tracking-[-0.015em] text-slate-900">
+                {activeTab === "settings" && settingsSection === "security"
+                  ? "설정 · 보안"
+                  : TAB_LABELS[activeTab]}
+              </span>
+              <span
+                className={`h-2 w-2 shrink-0 rounded-full ${
+                  !isOnline
+                    ? "bg-rose-500"
+                    : sseConnected
+                    ? "bg-emerald-500"
+                    : "bg-amber-400"
+                }`}
+                title={!isOnline ? "오프라인" : sseConnected ? "실시간 연결됨" : "재연결 중"}
+              />
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setPaletteOpen(true)}
+                className="flex h-9 w-9 items-center justify-center rounded-xl border border-slate-200 bg-surface text-slate-700 transition hover:bg-slate-50"
+                title="명령 팔레트 (Ctrl+K)"
+                aria-label="명령 팔레트 열기"
+              >
+                <Command className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                disabled={refreshing}
+                onClick={handleGlobalRefresh}
+                className="flex h-9 w-9 items-center justify-center rounded-xl border border-slate-200 bg-surface text-slate-700 transition hover:bg-slate-50 disabled:opacity-50"
+                title="전체 새로고침"
+                aria-label="전체 새로고침"
+              >
+                <RefreshCw className={`h-4 w-4 ${refreshing ? "animate-spin" : ""}`} />
+              </button>
+              <button
+                type="button"
+                disabled={locking}
+                onClick={() => void handleLock()}
+                className="flex h-9 items-center gap-1.5 rounded-xl border border-slate-200 bg-surface px-2.5 text-xs font-medium text-slate-800 transition hover:bg-slate-50 disabled:opacity-50"
+              >
+                <Lock className="h-3.5 w-3.5" /> {locking ? "잠금 중" : "잠금"}
+              </button>
+            </div>
+          </div>
+        </header>
+
+        {sseDisconnectedBanner && (
+          <div
+            className={`border-b px-4 py-2 text-xs lg:px-7 ${
+              !isOnline
+                ? "border-rose-200 bg-rose-50/90 text-rose-800"
+                : "border-amber-200 bg-amber-50/90 text-amber-800"
+            }`}
+          >
+            <div className="mx-auto flex max-w-[1360px] flex-wrap items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 font-medium">
+                <WifiOff
+                  className={`h-3.5 w-3.5 shrink-0 ${
+                    !isOnline ? "text-rose-600" : "text-amber-600"
+                  }`}
+                />
+                {!isOnline
+                  ? "오프라인 상태입니다. 네트워크가 복구되면 자동으로 재연결됩니다."
+                  : "실시간 연결이 잠시 끊겼습니다. 자동 재연결을 시도하고 있습니다."}
+              </span>
+              <button
+                type="button"
+                disabled={!isOnline}
+                onClick={() => {
+                  reconnectAttemptRef.current = 0;
+                  setSseNonce((n) => n + 1);
+                  handleGlobalRefresh();
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-surface px-2.5 py-1 text-caption font-semibold text-amber-900 shadow-sm transition hover:bg-amber-100/60 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <RefreshCw className="h-3 w-3" /> 지금 재연결
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Main Workspace Canvas */}
+        <main className="mx-auto w-full max-w-[1360px] flex-1 px-3 py-3 md:px-4 md:py-6 lg:px-8">
+          {activeTab === "feed" && (
+            <FeedView
+              topics={summary?.topics ?? []}
+              selectedTopic={selectedTopic}
+              onSelectTopic={setSelectedTopic}
+              onTopicsChanged={handleTopicsChanged}
+              refreshSignal={feedSignal}
+              resetDetailSignal={feedResetSignal}
+              initialMessageId={initialMessageId}
+              onInitialMessageConsumed={handleInitialMessageConsumed}
+              externalSearch={globalSearch}
+              onExternalSearchChange={setGlobalSearch}
+              totalUnread={unreadTotal}
+              onContinueInAgy={handleContinueInAgy}
+              onNotify={notifyFeed}
+            />
+          )}
+          {activeTab === "agy" && (
+            <AgyConsoleView
+              refreshSignal={agySignal}
+              pendingContinue={pendingAgyContinue}
+              onPendingContinueConsumed={handlePendingAgyContinueConsumed}
+              onJobsChanged={handleTopicsChanged}
+              onNotify={notifyAgy}
+            />
+          )}
+          {activeTab === "usage" && <UsageView refreshSignal={agySignal} />}
+          {activeTab === "artifacts" && (
+            <ArtifactsView refreshSignal={artifactsSignal} onNotify={notifyArtifacts} />
+          )}
+          {activeTab === "settings" && (
+            <SettingsView
+              topics={summary?.topics ?? []}
+              onTopicsChanged={handleTopicsChanged}
+              refreshSignal={settingsSignal}
+              section={settingsSection}
+              onSectionChange={setSettingsSection}
+              sidebarCountMode={sidebarCountMode}
+              onSidebarCountModeChange={handleSidebarCountModeChange}
+              onNotify={notifySettings}
+            />
+          )}
+        </main>
+      </div>
+
+      {/* Android / Mobile Bottom Nav (Clean Light) */}
+      <nav
+        className={`fixed inset-x-0 bottom-0 z-30 border-t border-slate-200/80 bg-white/95 pb-[env(safe-area-inset-bottom)] backdrop-blur-md md:hidden ${
+          keyboardOpen ? "hidden" : ""
+        }`}
+      >
+        <div className="grid h-16 grid-cols-5">
+          <button
+            type="button"
+            onClick={() => handleTabSelect("feed")}
+            className={`flex flex-col items-center justify-center gap-0.5 text-[10px] transition ${
+              activeTab === "feed" ? "font-semibold text-slate-900" : "font-medium text-slate-500"
+            }`}
+          >
+            <span
+              className={`relative flex h-7 w-11 items-center justify-center rounded-full transition ${
+                activeTab === "feed" ? "bg-slate-900/[0.08] text-slate-900" : ""
+              }`}
+            >
+              <Inbox className="h-5 w-5" />
+              {unreadTotal > 0 && (
+                <span className="absolute right-0 top-0 rounded-full bg-slate-900 px-1.5 font-mono text-[9px] font-bold leading-4 tabular-nums text-white">
+                  {unreadTotal > 99 ? "99+" : unreadTotal}
+                </span>
+              )}
+            </span>
+            알림
+          </button>
+          <button
+            type="button"
+            onClick={() => handleTabSelect("agy")}
+            className={`flex flex-col items-center justify-center gap-0.5 text-[10px] transition ${
+              activeTab === "agy" ? "font-semibold text-slate-900" : "font-medium text-slate-500"
+            }`}
+          >
+            <span
+              className={`relative flex h-7 w-11 items-center justify-center rounded-full transition ${
+                activeTab === "agy" ? "bg-slate-900/[0.08] text-slate-900" : ""
+              }`}
+            >
+              <Terminal className="h-5 w-5" />
+              {activeAgyJobs > 0 && (
+                <span className="absolute right-0.5 top-0 rounded-full bg-sky-500 px-1.5 font-mono text-[9px] font-bold leading-4 tabular-nums text-white">
+                  {activeAgyJobs}
+                </span>
+              )}
+            </span>
+            Agy
+          </button>
+          <button
+            type="button"
+            onClick={() => handleTabSelect("usage")}
+            className={`flex flex-col items-center justify-center gap-0.5 text-[10px] transition ${
+              activeTab === "usage" ? "font-semibold text-slate-900" : "font-medium text-slate-500"
+            }`}
+          >
+            <span
+              className={`flex h-7 w-11 items-center justify-center rounded-full transition ${
+                activeTab === "usage" ? "bg-slate-900/[0.08] text-slate-900" : ""
+              }`}
+            >
+              <Gauge className="h-5 w-5" />
+            </span>
+            사용량
+          </button>
+          <button
+            type="button"
+            onClick={() => handleTabSelect("artifacts")}
+            className={`flex flex-col items-center justify-center gap-0.5 text-[10px] transition ${
+              activeTab === "artifacts"
+                ? "font-semibold text-slate-900"
+                : "font-medium text-slate-500"
+            }`}
+          >
+            <span
+              className={`flex h-7 w-11 items-center justify-center rounded-full transition ${
+                activeTab === "artifacts" ? "bg-slate-900/[0.08] text-slate-900" : ""
+              }`}
+            >
+              <FolderOpen className="h-5 w-5" />
+            </span>
+            파일
+          </button>
+          <button
+            type="button"
+            onClick={() => handleTabSelect("settings")}
+            className={`flex flex-col items-center justify-center gap-0.5 text-[10px] transition ${
+              activeTab === "settings"
+                ? "font-semibold text-slate-900"
+                : "font-medium text-slate-500"
+            }`}
+          >
+            <span
+              className={`flex h-7 w-11 items-center justify-center rounded-full transition ${
+                activeTab === "settings" ? "bg-slate-900/[0.08] text-slate-900" : ""
+              }`}
+            >
+              <Settings className="h-5 w-5" />
+            </span>
+            설정
+          </button>
+        </div>
+      </nav>
+    </div>
+  );
+}

@@ -1,0 +1,58 @@
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    app_name: str = "Agy Hub"
+    tz: str = "Asia/Seoul"
+    app_domain: str = "localhost"
+
+    database_path: str = "/data/app.db"
+    app_static_dir: str = "/app/static"
+
+    app_pin_hash: str = ""
+    app_pin_raw: str = ""
+
+    session_secret: str = ""
+    session_expire_days: int = 14
+    cookie_secure: bool = True
+
+    pin_max_attempts: int = 5
+    pin_lockout_minutes: int = 15
+
+    workspace_work_dir: str = "/workspace/_work"
+
+    @property
+    def timezone(self) -> ZoneInfo:
+        try:
+            return ZoneInfo(self.tz)
+        except Exception:
+            return ZoneInfo("Asia/Seoul")
+
+    @property
+    def db_path(self) -> Path:
+        return Path(self.database_path)
+
+    @property
+    def static_dir(self) -> Path:
+        return Path(self.app_static_dir)
+
+    def now(self) -> datetime:
+        return datetime.now(self.timezone)
+
+    def now_iso(self) -> str:
+        return self.now().isoformat(timespec="seconds")
+
+
+settings = Settings()
