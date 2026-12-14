@@ -5,6 +5,7 @@ export { Card, CardHeader } from "./Card";
 export { ConfirmDialogHost } from "./ConfirmDialogHost";
 export { EmptyState } from "./EmptyState";
 export { Modal } from "./Modal";
+export { ModelGroupIcon } from "./ModelGroupIcon";
 export { SegmentedTabs, type SegmentedOption } from "./SegmentedTabs";
 export { Toast, type FloatingToast, type ToastTab } from "./Toast";
 export { ToggleSwitch } from "./ToggleSwitch";

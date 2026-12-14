@@ -64,6 +64,7 @@ import {
   CardHeader,
   EmptyState,
   Modal,
+  ModelGroupIcon,
   SegmentedTabs,
 } from "./ui";
 
@@ -1988,6 +1989,7 @@ export function AgyConsoleView({
                       >
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-1.5">
+                            <ModelGroupIcon group={b.group} className="h-3.5 w-3.5 shrink-0" />
                             <span className="truncate text-xs font-bold text-slate-800">
                               {b.group}
                             </span>

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Bot, Gauge, RefreshCw } from "lucide-react";
 import { AgyWorkerUsageSummary, isAbortError, listAgyWorkersUsage } from "../lib/api";
 import { formatModelCompact, formatModelDisplay } from "../lib/models";
-import { AlertBanner, Badge, Button, Card, EmptyState } from "./ui";
+import { AlertBanner, Badge, Button, Card, EmptyState, ModelGroupIcon } from "./ui";
 
 interface UsageViewProps {
   refreshSignal: number;
@@ -263,6 +263,10 @@ export function UsageView({ refreshSignal }: UsageViewProps) {
                       >
                         <div className="flex min-w-0 flex-1 items-center justify-between gap-2 sm:block">
                           <div className="flex min-w-0 items-center gap-1 sm:gap-1.5">
+                            <ModelGroupIcon
+                              group={b.group}
+                              className="h-3.5 w-3.5 shrink-0 sm:h-4 sm:w-4"
+                            />
                             <span className="truncate text-[11px] font-bold text-slate-800 sm:text-body-sm">
                               {b.group}
                             </span>
