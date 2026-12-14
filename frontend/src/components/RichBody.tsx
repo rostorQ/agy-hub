@@ -215,6 +215,16 @@ export function RichBody({ body, format, onOpenFile }: RichBodyProps) {
       <div className="markdown-body">
           <ReactMarkdown
             remarkPlugins={[remarkGfm]}
+            urlTransform={(url) => {
+              const trimmed = url.trim();
+              if (/^file:\/\//i.test(trimmed)) {
+                return resolveWorkspaceFileUrl(trimmed) ?? "";
+              }
+              if (/^(?:javascript|vbscript|data):/i.test(trimmed)) {
+                return "";
+              }
+              return trimmed;
+            }}
             components={{
               a: ({ href, children }) => {
                 const resolvedHref = resolveWorkspaceFileUrl(href);

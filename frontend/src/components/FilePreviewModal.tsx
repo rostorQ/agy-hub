@@ -152,22 +152,22 @@ export function FilePreviewModal({
       title={file?.name ?? "파일 미리보기"}
       onClose={onClose}
       disableClose={deleting}
-      maxWidth="lg"
+      maxWidth="full"
     >
       {file && (
         <div className="space-y-3">
-          <div className="max-h-[60vh] overflow-auto rounded-control border border-slate-200/80 bg-slate-50/60">
+          <div className="max-h-[65vh] overflow-auto rounded-control border border-slate-200/80 bg-slate-50/60 sm:max-h-[78vh]">
             {kind === "image" ? (
               <img
                 src={resolvedUrl}
                 alt={file.name}
-                className="mx-auto max-h-[60vh] w-auto max-w-full object-contain"
+                className="mx-auto max-h-[62vh] w-auto max-w-full object-contain sm:max-h-[76vh]"
               />
             ) : kind === "pdf" ? (
               <iframe
                 src={externalUrl}
                 title={file.name}
-                className="h-[60vh] w-full bg-white"
+                className="h-[62vh] w-full bg-white sm:h-[76vh]"
               />
             ) : kind === "other" ? (
               <p className="p-6 text-center text-xs text-slate-500">
@@ -187,7 +187,7 @@ export function FilePreviewModal({
                   srcDoc={text}
                   title={file.name}
                   sandbox="allow-scripts"
-                  className="h-[60vh] w-full bg-white"
+                  className="h-[62vh] w-full bg-white sm:h-[76vh]"
                 />
               ) : (
                 <pre className="whitespace-pre-wrap break-words p-4 font-mono text-xs leading-relaxed text-slate-800">

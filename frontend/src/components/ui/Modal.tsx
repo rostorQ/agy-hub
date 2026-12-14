@@ -6,7 +6,7 @@ interface ModalProps {
   title: string;
   titleExtra?: ReactNode;
   onClose: () => void;
-  maxWidth?: "sm" | "lg";
+  maxWidth?: "sm" | "lg" | "xl" | "full";
   disableClose?: boolean;
   children: ReactNode;
 }
@@ -101,7 +101,15 @@ export function Modal({
 
   if (!open) return null;
 
-  const widthCls = maxWidth === "sm" ? "max-w-sm" : "max-w-lg";
+  const widthCls =
+    maxWidth === "sm"
+      ? "max-w-sm"
+      : maxWidth === "xl"
+      ? "max-w-4xl"
+      : maxWidth === "full"
+      ? "sm:max-w-[92vw] lg:max-w-6xl xl:max-w-[1400px]"
+      : "max-w-lg";
+  const heightCls = maxWidth === "full" ? "max-h-[90dvh] sm:max-h-[92dvh]" : "max-h-[88dvh]";
 
   return (
     <div
@@ -116,7 +124,7 @@ export function Modal({
         role="dialog"
         aria-modal="true"
         aria-label={title}
-        className={`animate-modal-in max-h-[88dvh] w-full overflow-y-auto ${widthCls} rounded-t-modal border border-slate-200/80 bg-surface p-5 pb-[calc(1.25rem+env(safe-area-inset-bottom))] shadow-elevated focus:outline-none sm:rounded-modal sm:p-6`}
+        className={`animate-modal-in ${heightCls} w-full overflow-y-auto ${widthCls} rounded-t-modal border border-slate-200/80 bg-surface p-5 pb-[calc(1.25rem+env(safe-area-inset-bottom))] shadow-elevated focus:outline-none sm:rounded-modal sm:p-6`}
       >
         <div className="mb-4 flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-1.5">

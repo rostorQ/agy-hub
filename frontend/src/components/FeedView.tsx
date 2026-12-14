@@ -2092,7 +2092,20 @@ export function FeedView({
               <RichBody
                 body={selectedMsg.body}
                 format={selectedMsg.format}
-                onOpenFile={(f) => setPreviewFile(f)}
+                onOpenFile={(f) => {
+                  const matchedAtt = selectedMsg.attachments.find(
+                    (att) => att.name.toLowerCase() === f.name.toLowerCase()
+                  );
+                  if (matchedAtt) {
+                    setPreviewFile({
+                      name: matchedAtt.name,
+                      url: matchedAtt.url,
+                      mime_type: matchedAtt.mime_type,
+                    });
+                  } else {
+                    setPreviewFile(f);
+                  }
+                }}
               />
 
               {selectedMsg.attachments.length > 0 && (

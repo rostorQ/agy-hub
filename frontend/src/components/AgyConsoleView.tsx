@@ -1383,7 +1383,20 @@ export function AgyConsoleView({
                         <RichBody
                           body={job.output_markdown}
                           format="markdown"
-                          onOpenFile={(f) => setPreviewFile(f)}
+                          onOpenFile={(f) => {
+                            const matchedAtt = job.attachments.find(
+                              (att) => att.name.toLowerCase() === f.name.toLowerCase()
+                            );
+                            if (matchedAtt) {
+                              setPreviewFile({
+                                name: matchedAtt.name,
+                                url: matchedAtt.url,
+                                mime_type: matchedAtt.mime_type,
+                              });
+                            } else {
+                              setPreviewFile(f);
+                            }
+                          }}
                         />
                       </div>
                     )}
