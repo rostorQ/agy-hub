@@ -15,6 +15,8 @@ from app.config import settings
 
 COOKIE_NAME = "agy_hub_session"
 SESSION_SALT = "agy-hub-session-v1"
+FILE_TOKEN_SALT = "agy-hub-file-token-v1"
+FILE_TOKEN_MAX_AGE_SECONDS = 3600
 MIN_PIN_LENGTH = 6
 MAX_PIN_LENGTH = 12
 GLOBAL_FAIL_WINDOW_MINUTES = 10
@@ -96,6 +98,32 @@ def verify_session_token(
     return isinstance(payload, dict) and payload.get("pv") == pin_fingerprint(pin_hash)
 
 
+def create_file_token(secret: str, pin_hash: str, rel_path: str) -> str:
+    serializer = URLSafeTimedSerializer(secret, salt=FILE_TOKEN_SALT)
+    return serializer.dumps({"p": rel_path.lstrip("/"), "pv": pin_fingerprint(pin_hash)})
+
+
+def verify_file_token(
+    secret: str,
+    token: str,
+    pin_hash: str,
+    rel_path: str,
+    max_age_seconds: int = FILE_TOKEN_MAX_AGE_SECONDS,
+) -> bool:
+    if not secret or not token or not pin_hash:
+        return False
+    serializer = URLSafeTimedSerializer(secret, salt=FILE_TOKEN_SALT)
+    try:
+        payload = serializer.loads(token, max_age=max_age_seconds)
+    except (SignatureExpired, BadSignature):
+        return False
+    return (
+        isinstance(payload, dict)
+        and payload.get("pv") == pin_fingerprint(pin_hash)
+        and payload.get("p") == rel_path.lstrip("/")
+    )
+
+
 def set_session_cookie(response: Response, token: str) -> None:
     max_age = max(1, settings.session_expire_days) * 86400
     response.set_cookie(
@@ -104,7 +132,7 @@ def set_session_cookie(response: Response, token: str) -> None:
         max_age=max_age,
         httponly=True,
         secure=settings.cookie_secure,
-        samesite="strict",
+        samesite="lax",
         path="/",
     )
 
@@ -114,7 +142,7 @@ def clear_session_cookie(response: Response) -> None:
         key=COOKIE_NAME,
         httponly=True,
         secure=settings.cookie_secure,
-        samesite="strict",
+        samesite="lax",
         path="/",
     )
 
@@ -282,6 +310,26 @@ async def is_request_authenticated(
     secret = await get_effective_session_secret(db)
     max_age_seconds = max(1, settings.session_expire_days) * 86400
     return verify_session_token(secret, token, pin_hash, max_age_seconds)
+
+
+async def is_file_request_authorized(
+    request: Request,
+    db: aiosqlite.Connection,
+    rel_path: str,
+) -> bool:
+    if await is_request_authenticated(request, db):
+        return True
+
+    token = request.query_params.get("ft", "").strip()
+    if not token:
+        return False
+
+    pin_hash = await get_pin_hash(db)
+    if not pin_hash:
+        return False
+
+    secret = await get_effective_session_secret(db)
+    return verify_file_token(secret, token, pin_hash, rel_path)
 
 
 async def require_auth(request: Request) -> None:

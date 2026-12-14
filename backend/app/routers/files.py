@@ -3,13 +3,23 @@ from __future__ import annotations
 import mimetypes
 import re
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from fastapi.responses import FileResponse
+from pydantic import BaseModel
 
 from app.config import settings
-from app.security import require_auth, require_worker_auth
+from app.db import get_db
+from app.security import (
+    FILE_TOKEN_MAX_AGE_SECONDS,
+    create_file_token,
+    get_effective_session_secret,
+    get_pin_hash,
+    is_file_request_authorized,
+    require_auth,
+    require_worker_auth,
+)
 
 router = APIRouter(prefix="/api/files", tags=["files"])
 
@@ -118,8 +128,54 @@ async def list_artifacts(limit: int = 100) -> dict:
     return {"items": [item for _, item in entries[:safe_limit]]}
 
 
-@router.get("/artifact/{rel_path:path}", dependencies=[Depends(require_auth)])
-async def serve_artifact(rel_path: str) -> FileResponse:
+class SignFileRequest(BaseModel):
+    url: str
+
+
+async def _require_file_access(request: Request, rel_path: str) -> None:
+    async with get_db() as db:
+        authorized = await is_file_request_authorized(request, db, rel_path)
+    if not authorized:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="인증이 필요합니다. PIN을 입력해 주세요.",
+        )
+
+
+@router.post("/sign", dependencies=[Depends(require_auth)])
+async def sign_file_url(payload: SignFileRequest) -> dict:
+    clean_url = payload.url.strip().split("#", 1)[0].split("?", 1)[0]
+    rel_path: str | None = None
+    for prefix in ("/api/files/artifact/", "/api/files/upload/"):
+        if clean_url.startswith(prefix):
+            rel_path = unquote(clean_url[len(prefix):]).lstrip("/")
+            break
+
+    if not rel_path:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="서명할 수 없는 파일 경로입니다.",
+        )
+
+    async with get_db() as db:
+        pin_hash = await get_pin_hash(db)
+        if not pin_hash:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="인증이 필요합니다. PIN을 입력해 주세요.",
+            )
+        secret = await get_effective_session_secret(db)
+
+    token = create_file_token(secret, pin_hash, rel_path)
+    return {
+        "url": f"{clean_url}?ft={quote(token, safe='')}",
+        "expires_in": FILE_TOKEN_MAX_AGE_SECONDS,
+    }
+
+
+@router.get("/artifact/{rel_path:path}")
+async def serve_artifact(rel_path: str, request: Request) -> FileResponse:
+    await _require_file_access(request, rel_path)
     base = Path(settings.workspace_work_dir)
     try:
         target = _safe_resolve(base, rel_path)
@@ -158,8 +214,9 @@ async def delete_artifact(rel_path: str) -> dict:
     return {"deleted": True, "rel_path": rel_path}
 
 
-@router.get("/upload/{rel_path:path}", dependencies=[Depends(require_auth)])
-async def serve_upload(rel_path: str) -> FileResponse:
+@router.get("/upload/{rel_path:path}")
+async def serve_upload(rel_path: str, request: Request) -> FileResponse:
+    await _require_file_access(request, rel_path)
     target = _safe_resolve(Path(settings.workspace_work_dir), rel_path)
     return FileResponse(target)
 

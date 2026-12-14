@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Check, Copy, Download, ExternalLink, Loader2, Trash2 } from "lucide-react";
-import { fetchTextPreview, isAbortError } from "../lib/api";
+import { fetchTextPreview, isAbortError, signFileUrl } from "../lib/api";
 import { resolveWorkspaceFileUrl, RichBody } from "./RichBody";
 import { confirmAction } from "../lib/confirm";
 import { AlertBanner, Button, Modal } from "./ui";
@@ -60,9 +60,30 @@ export function FilePreviewModal({
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [htmlViewMode, setHtmlViewMode] = useState<"render" | "source">("render");
+  const [signedUrl, setSignedUrl] = useState<string | null>(null);
 
   const kind = file ? previewKind(file) : "other";
   const resolvedUrl = file ? resolveWorkspaceFileUrl(file.url) ?? file.url : "";
+  const externalUrl = signedUrl ?? resolvedUrl;
+
+  useEffect(() => {
+    setSignedUrl(null);
+    if (!file || !/^\/api\/files\/(?:artifact|upload)\//i.test(resolvedUrl)) {
+      return;
+    }
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        const res = await signFileUrl(resolvedUrl, controller.signal);
+        if (!controller.signal.aborted && res.url) {
+          setSignedUrl(res.url);
+        }
+      } catch {
+        // Fallback to resolvedUrl with session cookie
+      }
+    })();
+    return () => controller.abort();
+  }, [file, resolvedUrl]);
 
   useEffect(() => {
     setText("");
@@ -95,7 +116,7 @@ export function FilePreviewModal({
   const handleCopyLink = async () => {
     if (!file) return;
     try {
-      const abs = new URL(resolvedUrl, window.location.origin).toString();
+      const abs = new URL(externalUrl, window.location.origin).toString();
       await navigator.clipboard.writeText(abs);
       setCopied(true);
       onNotify?.("링크 복사 완료", file.name);
@@ -144,7 +165,7 @@ export function FilePreviewModal({
               />
             ) : kind === "pdf" ? (
               <iframe
-                src={resolvedUrl}
+                src={externalUrl}
                 title={file.name}
                 className="h-[60vh] w-full bg-white"
               />
@@ -217,16 +238,16 @@ export function FilePreviewModal({
               링크 복사
             </Button>
             <a
-              href={resolvedUrl}
+              href={externalUrl}
               download={file.name}
               className="inline-flex h-9 items-center justify-center gap-1.5 rounded-control border border-slate-200/90 bg-surface px-3.5 text-xs font-medium text-slate-700 shadow-sm transition hover:border-slate-300 hover:bg-slate-50"
             >
               <Download className="h-3.5 w-3.5" /> 다운로드
             </a>
             <a
-              href={resolvedUrl}
+              href={externalUrl}
               target="_blank"
-              rel="noopener noreferrer"
+              rel="noopener"
               className="inline-flex h-9 items-center justify-center gap-1.5 rounded-control border border-slate-200/90 bg-surface px-3.5 text-xs font-medium text-slate-700 shadow-sm transition hover:border-slate-300 hover:bg-slate-50"
             >
               <ExternalLink className="h-3.5 w-3.5" /> 새 탭

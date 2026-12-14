@@ -688,6 +688,17 @@ export async function fetchTextPreview(
   return { text, truncated: false };
 }
 
+export function signFileUrl(
+  url: string,
+  signal?: AbortSignal
+): Promise<{ url: string; expires_in: number }> {
+  return requestJson("/api/files/sign", {
+    method: "POST",
+    body: JSON.stringify({ url }),
+    signal,
+  });
+}
+
 // ---- Auto Rules ----
 export type MessageRuleAction = "mute_push" | "auto_read" | "auto_archive";
 
