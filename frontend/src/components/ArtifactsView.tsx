@@ -1,5 +1,6 @@
-import { ChangeEvent, useCallback, useEffect, useRef, useState } from "react";
+import { ChangeEvent, TouchEvent, useCallback, useEffect, useRef, useState } from "react";
 import {
+  Check,
   ExternalLink,
   FileCode2,
   FileText,
@@ -8,6 +9,7 @@ import {
   Loader2,
   RefreshCw,
   Search,
+  Trash2,
   Upload,
   X,
 } from "lucide-react";
@@ -19,6 +21,7 @@ import {
   listArtifacts,
   uploadFile,
 } from "../lib/api";
+import { confirmAction } from "../lib/confirm";
 import { FilePreviewModal } from "./FilePreviewModal";
 import { AlertBanner, Badge, Button, EmptyState, SegmentedTabs } from "./ui";
 
@@ -44,13 +47,29 @@ export function ArtifactsView({ refreshSignal, onNotify }: ArtifactsViewProps) {
   const [previewItem, setPreviewItem] = useState<ArtifactItem | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set());
+  const [bulkDeleting, setBulkDeleting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const loadAbortRef = useRef<AbortController | null>(null);
   const loadSeqRef = useRef(0);
+  const longPressTimerRef = useRef<number | null>(null);
+  const didLongPressRef = useRef(false);
+  const touchStartRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+
+  const itemKey = (item: ArtifactItem) => `${item.source ?? "artifact"}:${item.rel_path}`;
+  const isSelecting = selectedKeys.size > 0;
+
+  const clearLongPressTimer = () => {
+    if (longPressTimerRef.current) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  };
 
   useEffect(() => {
     return () => {
       loadAbortRef.current?.abort();
+      clearLongPressTimer();
     };
   }, []);
 
@@ -110,6 +129,95 @@ export function ArtifactsView({ refreshSignal, onNotify }: ArtifactsViewProps) {
       }
     } finally {
       setUploading(false);
+    }
+  };
+
+  const toggleSelectItem = (key: string) => {
+    setSelectedKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const handleBulkDelete = async () => {
+    if (bulkDeleting || selectedKeys.size === 0) return;
+    const targets = items.filter((it) => selectedKeys.has(itemKey(it)));
+    if (targets.length === 0) return;
+
+    const ok = await confirmAction({
+      title: "선택한 파일 영구 삭제",
+      message: `선택한 파일 ${targets.length}개를 영구 삭제할까요?`,
+      confirmLabel: `${targets.length}개 삭제`,
+    });
+    if (!ok) return;
+
+    setBulkDeleting(true);
+    let deletedCount = 0;
+    const deletedSet = new Set<string>();
+    try {
+      for (const target of targets) {
+        try {
+          if (target.source === "upload") {
+            await deleteUpload(target.rel_path);
+          } else {
+            await deleteArtifact(target.rel_path);
+          }
+          deletedCount += 1;
+          deletedSet.add(itemKey(target));
+        } catch {
+          // Continue deleting remaining files
+        }
+      }
+      if (deletedSet.size > 0) {
+        setItems((prev) => prev.filter((it) => !deletedSet.has(itemKey(it))));
+        setSelectedKeys((prev) => {
+          const next = new Set(prev);
+          for (const k of deletedSet) next.delete(k);
+          return next;
+        });
+        onNotify?.("파일 삭제됨", `${deletedCount}개 파일을 삭제했습니다.`);
+      } else {
+        onNotify?.("파일 삭제 실패", "선택한 파일을 삭제하지 못했습니다.", "error");
+      }
+    } finally {
+      setBulkDeleting(false);
+    }
+  };
+
+  const handleItemTouchStart = (key: string, e: TouchEvent<HTMLButtonElement>) => {
+    clearLongPressTimer();
+    didLongPressRef.current = false;
+    if (isSelecting) return;
+    const touch = e.touches[0];
+    if (!touch) return;
+    touchStartRef.current = { x: touch.clientX, y: touch.clientY };
+    longPressTimerRef.current = window.setTimeout(() => {
+      longPressTimerRef.current = null;
+      didLongPressRef.current = true;
+      try {
+        if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
+          navigator.vibrate(25);
+        }
+      } catch {
+        // Ignore
+      }
+      toggleSelectItem(key);
+      window.setTimeout(() => {
+        didLongPressRef.current = false;
+      }, 350);
+    }, 480);
+  };
+
+  const handleItemTouchMove = (e: TouchEvent<HTMLButtonElement>) => {
+    const touch = e.touches[0];
+    if (!touch) return;
+    if (
+      Math.abs(touch.clientX - touchStartRef.current.x) > 10 ||
+      Math.abs(touch.clientY - touchStartRef.current.y) > 10
+    ) {
+      clearLongPressTimer();
     }
   };
 
@@ -234,6 +342,50 @@ export function ArtifactsView({ refreshSignal, onNotify }: ArtifactsViewProps) {
 
       {error && <AlertBanner tone="error" message={error} onRetry={() => void load()} />}
 
+      {/* Selection Bar (only visible after long-press / multi-select) */}
+      {isSelecting && (
+        <div className="flex items-center justify-between gap-2 rounded-card border border-indigo-200 bg-indigo-50/90 px-3 py-2 shadow-sm">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                if (selectedKeys.size >= filtered.length) {
+                  setSelectedKeys(new Set());
+                } else {
+                  setSelectedKeys(new Set(filtered.map(itemKey)));
+                }
+              }}
+              className="rounded-lg border border-indigo-200 bg-white px-2 py-1 text-2xs font-semibold text-indigo-800 hover:bg-indigo-50"
+            >
+              {selectedKeys.size >= filtered.length ? "전체 해제" : "전체 선택"}
+            </button>
+            <span className="text-xs font-semibold tabular-nums text-indigo-950">
+              {selectedKeys.size}개 선택
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <Button
+              variant="danger"
+              size="xs"
+              loading={bulkDeleting}
+              disabled={bulkDeleting}
+              onClick={() => void handleBulkDelete()}
+            >
+              {!bulkDeleting && <Trash2 className="h-3 w-3" />}
+              삭제
+            </Button>
+            <Button
+              variant="ghost"
+              size="xs"
+              disabled={bulkDeleting}
+              onClick={() => setSelectedKeys(new Set())}
+            >
+              취소
+            </Button>
+          </div>
+        </div>
+      )}
+
       {loading && items.length === 0 ? (
         <div className="grid gap-2 sm:grid-cols-2 sm:gap-4 lg:grid-cols-3 xl:grid-cols-4">
           {[0, 1, 2, 3].map((idx) => (
@@ -269,13 +421,45 @@ export function ArtifactsView({ refreshSignal, onNotify }: ArtifactsViewProps) {
               item.name.endsWith(".md") ||
               item.name.endsWith(".json");
             const ext = item.name.includes(".") ? item.name.split(".").pop() : "file";
+            const key = itemKey(item);
+            const isChecked = selectedKeys.has(key);
             return (
               <button
-                key={`${item.source ?? "artifact"}:${item.rel_path}`}
+                key={key}
                 type="button"
-                onClick={() => setPreviewItem(item)}
-                className="ui-card group flex flex-row items-center gap-3 overflow-hidden p-2.5 text-left transition duration-200 hover:border-slate-300 hover:shadow-card-hover sm:flex-col sm:items-stretch sm:gap-0 sm:p-0 sm:hover:-translate-y-0.5"
+                onTouchStart={(e) => handleItemTouchStart(key, e)}
+                onTouchMove={handleItemTouchMove}
+                onTouchEnd={clearLongPressTimer}
+                onTouchCancel={clearLongPressTimer}
+                onContextMenu={(e) => {
+                  if (isSelecting || didLongPressRef.current) e.preventDefault();
+                }}
+                onClick={(e) => {
+                  if (didLongPressRef.current) return;
+                  if (isSelecting || e.ctrlKey || e.metaKey || e.shiftKey) {
+                    e.preventDefault();
+                    toggleSelectItem(key);
+                    return;
+                  }
+                  setPreviewItem(item);
+                }}
+                className={`ui-card group relative flex select-none flex-row items-center gap-3 overflow-hidden p-2.5 text-left transition duration-200 sm:flex-col sm:items-stretch sm:gap-0 sm:p-0 sm:hover:-translate-y-0.5 ${
+                  isChecked
+                    ? "border-indigo-500 bg-indigo-50/70 ring-2 ring-indigo-500/20"
+                    : "hover:border-slate-300 hover:shadow-card-hover"
+                }`}
               >
+                {isSelecting && (
+                  <span
+                    className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full border transition sm:absolute sm:left-2.5 sm:top-2.5 sm:z-10 ${
+                      isChecked
+                        ? "border-indigo-600 bg-indigo-600 text-white"
+                        : "border-slate-300 bg-white/90 text-transparent"
+                    }`}
+                  >
+                    <Check className="h-3 w-3" />
+                  </span>
+                )}
                 {isImg ? (
                   <div className="h-11 w-11 shrink-0 overflow-hidden rounded-lg border border-slate-100 bg-slate-50 sm:h-36 sm:w-full sm:rounded-none sm:border-0 sm:border-b">
                     <img

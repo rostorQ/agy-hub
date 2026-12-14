@@ -245,6 +245,8 @@ export function FeedView({
   const touchStartYRef = useRef(0);
   const swipeAxisRef = useRef<"x" | "y" | null>(null);
   const didSwipeRef = useRef(false);
+  const longPressTimerRef = useRef<number | null>(null);
+  const didLongPressRef = useRef(false);
   const pushedHistoryRef = useRef(false);
   const selectedMsgRef = useRef<PushMessage | null>(null);
   selectedMsgRef.current = selectedMsg;
@@ -285,6 +287,9 @@ export function FeedView({
   useEffect(() => {
     return () => {
       loadAbortRef.current?.abort();
+      if (longPressTimerRef.current) {
+        window.clearTimeout(longPressTimerRef.current);
+      }
     };
   }, []);
 
@@ -1076,7 +1081,16 @@ export function FeedView({
     filterMode !== "all" || selectedTopic !== "all" || externalSearch.trim() !== "";
   const selectedAgyContinue = selectedMsg ? extractAgyContinue(selectedMsg) : null;
 
+  const clearLongPressTimer = () => {
+    if (longPressTimerRef.current) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  };
+
   const handleRowTouchStart = (msgId: number, e: TouchEvent<HTMLDivElement>) => {
+    clearLongPressTimer();
+    didLongPressRef.current = false;
     if (isSelecting) return;
     const touch = e.touches[0];
     if (!touch) return;
@@ -1090,6 +1104,24 @@ export function FeedView({
     swipeAxisRef.current = null;
     didSwipeRef.current = false;
     setSwipeState({ id: msgId, dx: 0 });
+
+    longPressTimerRef.current = window.setTimeout(() => {
+      longPressTimerRef.current = null;
+      didLongPressRef.current = true;
+      swipeAxisRef.current = null;
+      setSwipeState(null);
+      try {
+        if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
+          navigator.vibrate(25);
+        }
+      } catch {
+        // Ignore
+      }
+      toggleMessageSelection(msgId);
+      window.setTimeout(() => {
+        didLongPressRef.current = false;
+      }, 350);
+    }, 480);
   };
 
   const handleRowTouchMove = (msgId: number, e: TouchEvent<HTMLDivElement>) => {
@@ -1098,6 +1130,10 @@ export function FeedView({
     if (!touch) return;
     const dx = touch.clientX - touchStartXRef.current;
     const dy = touch.clientY - touchStartYRef.current;
+
+    if (Math.abs(dx) > 10 || Math.abs(dy) > 10) {
+      clearLongPressTimer();
+    }
 
     if (swipeAxisRef.current === null) {
       if (Math.abs(dx) < 12 && Math.abs(dy) < 12) return;
@@ -1111,7 +1147,8 @@ export function FeedView({
   };
 
   const handleRowTouchEnd = (msg: PushMessage) => {
-    if (isSelecting) return;
+    clearLongPressTimer();
+    if (isSelecting || didLongPressRef.current) return;
     const dx = swipeState?.id === msg.id ? swipeState.dx : 0;
     const wasHorizontal = swipeAxisRef.current === "x" && Math.abs(dx) > 12;
     swipeAxisRef.current = null;
@@ -1373,7 +1410,19 @@ export function FeedView({
                   size="xs"
                   disabled={selectedIds.size === 0 || bulkActionBusy !== null}
                   loading={bulkActionBusy === "delete"}
-                  onClick={() => setShowBulkDeleteConfirm(true)}
+                  onClick={() => {
+                    void (async () => {
+                      const ok = await confirmAction({
+                        title: "선택한 알림 삭제",
+                        message:
+                          selectedPinnedCount > 0
+                            ? `선택한 알림 ${selectedIds.size}건(고정됨 ${selectedPinnedCount}건 포함)을 영구 삭제할까요?`
+                            : `선택한 알림 ${selectedIds.size}건을 영구 삭제할까요?`,
+                        confirmLabel: `${selectedIds.size}건 삭제`,
+                      });
+                      if (ok) await handleBulkDelete();
+                    })();
+                  }}
                 >
                   {bulkActionBusy !== "delete" && <Trash2 className="h-3 w-3" />}
                   삭제
@@ -1585,8 +1634,16 @@ export function FeedView({
                         onTouchStart={(e) => handleRowTouchStart(msg.id, e)}
                         onTouchMove={(e) => handleRowTouchMove(msg.id, e)}
                         onTouchEnd={() => handleRowTouchEnd(msg)}
+                        onTouchCancel={() => {
+                          clearLongPressTimer();
+                          swipeAxisRef.current = null;
+                          setSwipeState(null);
+                        }}
+                        onContextMenu={(e) => {
+                          if (isSelecting || didLongPressRef.current) e.preventDefault();
+                        }}
                         onClick={(e: ReactMouseEvent<HTMLDivElement>) => {
-                          if (didSwipeRef.current) return;
+                          if (didSwipeRef.current || didLongPressRef.current) return;
                           if (e.shiftKey) {
                             e.preventDefault();
                             window.getSelection()?.removeAllRanges();
