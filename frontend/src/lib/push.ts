@@ -27,9 +27,23 @@ export function urlBase64ToUint8Array(base64String: string): Uint8Array {
   return outputArray;
 }
 
+let swControllerListenerBound = false;
+
 export async function registerServiceWorker(): Promise<ServiceWorkerRegistration | null> {
   if (!("serviceWorker" in navigator)) return null;
-  return navigator.serviceWorker.register("/sw.js", { scope: "/" });
+  const hadController = Boolean(navigator.serviceWorker.controller);
+  if (hadController && !swControllerListenerBound) {
+    swControllerListenerBound = true;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      window.location.reload();
+    });
+  }
+  const reg = await navigator.serviceWorker.register("/sw.js", {
+    scope: "/",
+    updateViaCache: "none",
+  });
+  void reg.update().catch(() => {});
+  return reg;
 }
 
 export async function getServiceWorkerStatus(): Promise<

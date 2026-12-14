@@ -1,6 +1,6 @@
 /* Agy Hub Service Worker for Android / Web Push PWA */
 
-const CACHE_NAME = "agy-hub-shell-v4";
+const CACHE_NAME = "agy-hub-shell-v5";
 const PRECACHE_URLS = [
   "/",
   "/manifest.webmanifest",
@@ -51,7 +51,7 @@ self.addEventListener("fetch", (event) => {
 
   if (request.mode === "navigate") {
     event.respondWith(
-      fetch(request)
+      fetch(new Request(request, { cache: "no-cache" }))
         .then((response) => {
           if (response.ok) {
             const copy = response.clone();
