@@ -184,13 +184,17 @@ CREATE INDEX IF NOT EXISTS idx_push_delivery_logs_id
 
 CREATE TABLE IF NOT EXISTS ops_agents (
     agent_id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL DEFAULT '',
     hostname TEXT NOT NULL DEFAULT '',
     workdir TEXT NOT NULL DEFAULT '/',
+    agent_url TEXT NOT NULL DEFAULT '',
+    agent_token TEXT NOT NULL DEFAULT '',
     last_seen_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS ops_commands (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_id TEXT NOT NULL DEFAULT '',
     command TEXT NOT NULL,
     workdir TEXT NOT NULL DEFAULT '',
     requested_by TEXT NOT NULL DEFAULT 'user',
@@ -287,6 +291,30 @@ async def init_db() -> None:
         if "quota_json" not in wcols:
             await db.execute(
                 "ALTER TABLE agy_workers ADD COLUMN quota_json TEXT NOT NULL DEFAULT '[]'"
+            )
+
+        oacol_cur = await db.execute("PRAGMA table_info(ops_agents)")
+        oacols = {str(r["name"]) for r in await oacol_cur.fetchall()}
+        await oacol_cur.close()
+        if "display_name" not in oacols:
+            await db.execute(
+                "ALTER TABLE ops_agents ADD COLUMN display_name TEXT NOT NULL DEFAULT ''"
+            )
+        if "agent_url" not in oacols:
+            await db.execute(
+                "ALTER TABLE ops_agents ADD COLUMN agent_url TEXT NOT NULL DEFAULT ''"
+            )
+        if "agent_token" not in oacols:
+            await db.execute(
+                "ALTER TABLE ops_agents ADD COLUMN agent_token TEXT NOT NULL DEFAULT ''"
+            )
+
+        occol_cur = await db.execute("PRAGMA table_info(ops_commands)")
+        occols = {str(r["name"]) for r in await occol_cur.fetchall()}
+        await occol_cur.close()
+        if "agent_id" not in occols:
+            await db.execute(
+                "ALTER TABLE ops_commands ADD COLUMN agent_id TEXT NOT NULL DEFAULT ''"
             )
 
         now_iso = settings.now_iso()

@@ -784,17 +784,6 @@ export function SettingsView({
     }
   };
 
-  const previewVibration = (mode: PushVibrateMode) => {
-    try {
-      if (typeof navigator === "undefined" || typeof navigator.vibrate !== "function") return;
-      if (mode === "short") navigator.vibrate([100]);
-      else if (mode === "strong") navigator.vibrate([220, 100, 220, 100, 280]);
-      else if (mode === "default" || mode === "high_only") navigator.vibrate([140, 80, 140]);
-    } catch {
-      // Ignore unsupported vibrate
-    }
-  };
-
   const persistPushStyle = async (next: {
     vibrate_mode: PushVibrateMode;
     silent: boolean;
@@ -1158,13 +1147,13 @@ export function SettingsView({
             )}
           </div>
 
-          {/* Push Style (Vibration, Silent, Privacy) */}
+          {/* Push Style (3-step Sound/Vibrate Mode + Privacy) */}
           <div className="mt-5 border-t border-slate-100 pt-5">
             <div className="mb-3 flex items-center justify-between gap-3">
               <div>
                 <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
                   <Bell className="h-4 w-4 text-slate-600" />
-                  <span>진동 · 알림 스타일</span>
+                  <span>알림 수신 모드</span>
                 </div>
                 <p className="mt-0.5 text-caption text-slate-400">변경 시 자동 저장</p>
               </div>
@@ -1179,61 +1168,63 @@ export function SettingsView({
 
             <div className="space-y-3 rounded-control border border-slate-200/80 bg-slate-50/70 p-3.5">
               <div>
-                <p className="mb-2 text-xs font-medium text-slate-700">진동 패턴 (Android)</p>
-                <div className="grid grid-cols-3 gap-1.5 sm:grid-cols-5">
+                <div className="grid grid-cols-3 gap-1.5">
                   {(
                     [
-                      { value: "default", label: "기본 (2회)" },
-                      { value: "short", label: "짧게 1회" },
-                      { value: "strong", label: "강하게" },
-                      { value: "high_only", label: "긴급만" },
-                      { value: "off", label: "진동 끄기" },
+                      {
+                        key: "all",
+                        label: "전체 울림",
+                        desc: "모든 알림 소리·진동",
+                        vibrate_mode: "default" as PushVibrateMode,
+                        silent: false,
+                        active: !pushSilent && vibrateMode !== "high_only",
+                      },
+                      {
+                        key: "high_only",
+                        label: "긴급만 울림",
+                        desc: "일반은 조용히 표시",
+                        vibrate_mode: "high_only" as PushVibrateMode,
+                        silent: false,
+                        active: !pushSilent && vibrateMode === "high_only",
+                      },
+                      {
+                        key: "silent",
+                        label: "전체 무음",
+                        desc: "모든 알림 조용히 표시",
+                        vibrate_mode: "off" as PushVibrateMode,
+                        silent: true,
+                        active: pushSilent,
+                      },
                     ] as const
-                  ).map((opt) => {
-                    const active = vibrateMode === opt.value;
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        disabled={styleSaving || pushSilent}
-                        onClick={() => {
-                          previewVibration(opt.value);
-                          void persistPushStyle({
-                            vibrate_mode: opt.value,
-                            silent: pushSilent,
-                            privacy_mode: pushPrivacy,
-                          });
-                        }}
-                        className={`h-9 rounded-lg border px-2 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-45 ${
-                          active
-                            ? "border-slate-900 bg-slate-900 font-semibold text-white shadow-sm"
-                            : "border-slate-200 bg-white text-slate-700 hover:bg-slate-100"
+                  ).map((opt) => (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      disabled={styleSaving}
+                      onClick={() =>
+                        void persistPushStyle({
+                          vibrate_mode: opt.vibrate_mode,
+                          silent: opt.silent,
+                          privacy_mode: pushPrivacy,
+                        })
+                      }
+                      className={`flex flex-col items-center justify-center rounded-lg border px-2 py-2 text-center transition disabled:cursor-not-allowed disabled:opacity-45 ${
+                        opt.active
+                          ? "border-slate-900 bg-slate-900 text-white shadow-sm"
+                          : "border-slate-200 bg-white text-slate-700 hover:bg-slate-100"
+                      }`}
+                    >
+                      <span className="text-xs font-semibold">{opt.label}</span>
+                      <span
+                        className={`mt-0.5 text-[10px] leading-tight ${
+                          opt.active ? "text-slate-300" : "text-slate-400"
                         }`}
                       >
-                        {opt.label}
-                      </button>
-                    );
-                  })}
+                        {opt.desc}
+                      </span>
+                    </button>
+                  ))}
                 </div>
-              </div>
-
-              <div className="flex items-center justify-between gap-3 border-t border-slate-200/70 pt-2.5">
-                <div className="min-w-0">
-                  <p className="text-xs font-medium text-slate-800">무음 알림</p>
-                  <p className="text-2xs text-slate-500">소리·진동 없이 알림창에만 조용히 표시</p>
-                </div>
-                <ToggleSwitch
-                  checked={pushSilent}
-                  disabled={styleSaving}
-                  onChange={(next) =>
-                    void persistPushStyle({
-                      vibrate_mode: vibrateMode,
-                      silent: next,
-                      privacy_mode: pushPrivacy,
-                    })
-                  }
-                  label="무음 알림"
-                />
               </div>
 
               <div className="flex items-center justify-between gap-3 border-t border-slate-200/70 pt-2.5">

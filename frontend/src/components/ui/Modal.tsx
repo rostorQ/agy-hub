@@ -4,6 +4,7 @@ import { X } from "lucide-react";
 interface ModalProps {
   open: boolean;
   title: string;
+  titleExtra?: ReactNode;
   onClose: () => void;
   maxWidth?: "sm" | "lg";
   disableClose?: boolean;
@@ -16,6 +17,7 @@ const FOCUSABLE_SELECTOR =
 export function Modal({
   open,
   title,
+  titleExtra,
   onClose,
   maxWidth = "lg",
   disableClose = false,
@@ -117,7 +119,12 @@ export function Modal({
         className={`animate-modal-in max-h-[88dvh] w-full overflow-y-auto ${widthCls} rounded-t-modal border border-slate-200/80 bg-surface p-5 pb-[calc(1.25rem+env(safe-area-inset-bottom))] shadow-elevated focus:outline-none sm:rounded-modal sm:p-6`}
       >
         <div className="mb-4 flex items-center justify-between gap-2">
-          <h3 className="text-base font-bold tracking-[-0.015em] text-slate-900">{title}</h3>
+          <div className="flex min-w-0 items-center gap-1.5">
+            <h3 className="truncate text-base font-bold tracking-[-0.015em] text-slate-900">
+              {title}
+            </h3>
+            {titleExtra}
+          </div>
           <button
             type="button"
             disabled={disableClose}

@@ -808,14 +808,18 @@ export function bulkDeleteAgyJobs(payload: {
 // ---- Host Ops Commands (Delete-blocked) ----
 export interface OpsAgentInfo {
   agent_id: string;
+  display_name?: string;
   hostname: string;
   workdir: string;
+  agent_url?: string;
+  mode?: "direct" | "poll";
   last_seen_at: string;
   online: boolean;
 }
 
 export interface OpsCommandItem {
   id: number;
+  agent_id?: string;
   command: string;
   workdir: string;
   requested_by: string;
@@ -835,8 +839,28 @@ export function listOpsCommands(
   return requestJson(`/api/ops/commands?limit=${limit}`, { signal });
 }
 
+export function registerOpsAgent(payload: {
+  agent_id: string;
+  display_name?: string;
+  agent_url: string;
+  agent_token: string;
+  workdir?: string;
+}): Promise<OpsAgentInfo & { ok: boolean }> {
+  return requestJson("/api/ops/agents", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteOpsAgent(agentId: string): Promise<{ deleted: boolean; agent_id: string }> {
+  return requestJson(`/api/ops/agents/${encodeURIComponent(agentId)}`, {
+    method: "DELETE",
+  });
+}
+
 export function execOpsCommand(payload: {
   command: string;
+  agent_id?: string;
   workdir?: string;
   wait?: boolean;
   timeout?: number;

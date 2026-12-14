@@ -18,6 +18,7 @@ import {
   Filter,
   Loader2,
   Paperclip,
+  Pencil,
   Plus,
   RotateCcw,
   Search,
@@ -242,6 +243,7 @@ export function AgyConsoleView({
     availableModels: string[];
   } | null>(null);
   const [editingWorkerName, setEditingWorkerName] = useState("");
+  const [editingWorkerNameOpen, setEditingWorkerNameOpen] = useState(false);
   const [editingModel, setEditingModel] = useState("");
   const [selectedFamilyTab, setSelectedFamilyTab] = useState<ModelFamily | "default">("default");
   const [showCustomModelInput, setShowCustomModelInput] = useState(false);
@@ -359,8 +361,10 @@ export function AgyConsoleView({
       setWorkerUsage(null);
       setUsageError(null);
       setShowCustomModelInput(false);
+      setEditingWorkerNameOpen(false);
       return;
     }
+    setEditingWorkerNameOpen(false);
     const trimmed = editingModel.trim();
     setSelectedFamilyTab(trimmed ? parseModelMeta(trimmed).family : "default");
     const controller = new AbortController();
@@ -1699,26 +1703,46 @@ export function AgyConsoleView({
       {/* Per-Worker Name & Model Configuration Modal */}
       <Modal
         open={editingWorker !== null}
-        title={editingWorker ? `${editingWorker.label} 설정` : "워커 설정"}
+        title={editingWorker ? `${editingWorkerName.trim() || editingWorker.label} 설정` : "워커 설정"}
+        titleExtra={
+          editingWorker ? (
+            <button
+              type="button"
+              onClick={() => setEditingWorkerNameOpen((v) => !v)}
+              aria-label="워커 이름 변경"
+              title="워커 이름 변경"
+              className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border transition ${
+                editingWorkerNameOpen
+                  ? "border-slate-900 bg-slate-900 text-white"
+                  : "border-slate-200 bg-slate-50 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+              }`}
+            >
+              <Pencil className="h-3.5 w-3.5" />
+            </button>
+          ) : null
+        }
         onClose={() => setEditingWorker(null)}
         disableClose={savingWorkerModel}
         maxWidth="sm"
       >
         <form onSubmit={(e) => void handleSaveWorkerModel(e)} className="space-y-4">
-          <div>
-            <label className="mb-1 block text-xs font-medium text-slate-700">
-              워커 이름
-            </label>
-            <input
-              type="text"
-              required
-              maxLength={80}
-              value={editingWorkerName}
-              onChange={(e) => setEditingWorkerName(e.target.value)}
-              placeholder="예: Agy 1번 (빠른 요약)"
-              className="ui-input h-10 w-full px-3 text-[16px] sm:text-xs"
-            />
-          </div>
+          {editingWorkerNameOpen && (
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-700">
+                워커 이름
+              </label>
+              <input
+                type="text"
+                required
+                autoFocus
+                maxLength={80}
+                value={editingWorkerName}
+                onChange={(e) => setEditingWorkerName(e.target.value)}
+                placeholder="예: Agy 1번 (빠른 요약)"
+                className="ui-input h-10 w-full px-3 text-[16px] sm:text-xs"
+              />
+            </div>
+          )}
 
           {(() => {
             const liveSlugs = Array.from(

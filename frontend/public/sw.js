@@ -1,6 +1,6 @@
 /* Agy Hub Service Worker for Android / Web Push PWA */
 
-const CACHE_NAME = "agy-hub-shell-v5";
+const CACHE_NAME = "agy-hub-shell-v6";
 const PRECACHE_URLS = [
   "/",
   "/manifest.webmanifest",
@@ -134,22 +134,14 @@ self.addEventListener("push", (event) => {
       ]
     : [{ action: "open", title: "열기" }];
 
-  const silent = Boolean(data.silent);
   const vibrateMode = data.vibrate_mode || "default";
-  let vibratePattern;
-  if (!silent) {
-    if (vibrateMode === "short") {
-      vibratePattern = [100];
-    } else if (vibrateMode === "strong") {
-      vibratePattern = [220, 100, 220, 100, 280];
-    } else if (vibrateMode === "high_only") {
-      vibratePattern = data.priority === "high" ? [200, 100, 200, 100, 250] : undefined;
-    } else if (vibrateMode === "off") {
-      vibratePattern = undefined;
-    } else {
-      vibratePattern = data.priority === "high" ? [200, 100, 200, 100, 250] : [140, 80, 140];
-    }
-  }
+  const silent =
+    Boolean(data.silent) || (vibrateMode === "high_only" && data.priority !== "high");
+  const vibratePattern = silent
+    ? undefined
+    : data.priority === "high"
+    ? [200, 100, 200, 100, 250]
+    : [140, 80, 140];
 
   const options = {
     body: data.body,
