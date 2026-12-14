@@ -9,7 +9,7 @@ import {
   OpsCommandItem,
   registerOpsAgent,
 } from "../lib/api";
-import { askConfirm } from "../lib/confirm";
+import { confirmAction } from "../lib/confirm";
 import { AlertBanner, Badge, Button, Modal } from "./ui";
 
 interface HostOpsModalProps {
@@ -116,11 +116,11 @@ export function HostOpsModal({ open, onClose, onNotify }: HostOpsModalProps) {
   };
 
   const handleDeleteAgent = async (agent: OpsAgentInfo) => {
-    const ok = await askConfirm({
+    const ok = await confirmAction({
       title: "서버 연결 해제",
       message: `${agent.display_name || agent.agent_id} 연결을 목록에서 삭제할까요?`,
       confirmLabel: "삭제",
-      tone: "danger",
+      danger: true,
     });
     if (!ok) return;
     try {
