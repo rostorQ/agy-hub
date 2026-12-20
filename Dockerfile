@@ -32,7 +32,6 @@ COPY backend/requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY backend/app ./app
-COPY backend/agents ./agents
 COPY --from=frontend-builder /build/frontend/dist ./static
 
 RUN mkdir -p /data /workspace/_work
