@@ -23,7 +23,8 @@ import {
 } from "../lib/api";
 import { confirmAction } from "../lib/confirm";
 import { FilePreviewModal } from "./FilePreviewModal";
-import { AlertBanner, Badge, Button, EmptyState, SegmentedTabs } from "./ui";
+import { WorkspaceFileBrowser } from "./WorkspaceFileBrowser";
+import { AlertBanner, Button, EmptyState, SegmentedTabs } from "./ui";
 
 interface ArtifactsViewProps {
   refreshSignal: number;
@@ -39,6 +40,7 @@ function formatSize(bytes: number): string {
 }
 
 export function ArtifactsView({ refreshSignal, onNotify }: ArtifactsViewProps) {
+  const [viewMode, setViewMode] = useState<"explorer" | "artifacts">("explorer");
   const [items, setItems] = useState<ArtifactItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -263,15 +265,22 @@ export function ArtifactsView({ refreshSignal, onNotify }: ArtifactsViewProps) {
 
   return (
     <div className="space-y-2.5 md:space-y-5">
-      {/* Page Title Header (Compact 1-row on Mobile) */}
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-2">
+      {/* Page Title Header + Explorer / Artifacts Switcher */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           <h1 className="ui-page-title hidden md:block">파일함</h1>
-          <Badge tone="neutral" shape="pill" className="bg-surface font-mono tabular-nums">
-            {filtered.length}개 파일
-          </Badge>
+          <SegmentedTabs
+            size="sm"
+            value={viewMode}
+            onChange={(v) => setViewMode(v as "explorer" | "artifacts")}
+            options={[
+              { value: "explorer", label: "워크스페이스 탐색기" },
+              { value: "artifacts", label: `아티팩트 (${items.length})` },
+            ]}
+          />
         </div>
 
+        {viewMode === "artifacts" && (
         <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
           <input
             ref={fileInputRef}
@@ -304,8 +313,13 @@ export function ArtifactsView({ refreshSignal, onNotify }: ArtifactsViewProps) {
             <span className="hidden sm:inline">새로고침</span>
           </Button>
         </div>
+        )}
       </div>
 
+      {viewMode === "explorer" ? (
+        <WorkspaceFileBrowser refreshSignal={refreshSignal} onNotify={onNotify} />
+      ) : (
+        <>
       {/* Segmented Filter + Search */}
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
         <SegmentedTabs
@@ -511,6 +525,8 @@ export function ArtifactsView({ refreshSignal, onNotify }: ArtifactsViewProps) {
         deleting={deleting}
         onNotify={onNotify}
       />
+        </>
+      )}
     </div>
   );
 }

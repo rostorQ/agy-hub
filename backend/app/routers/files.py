@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import mimetypes
 import re
+import shutil
 from pathlib import Path
 from urllib.parse import quote, unquote
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.config import settings
 from app.db import get_db
@@ -274,3 +275,195 @@ async def worker_upload_artifact(
         "mime_type": mime_type,
         "url": f"/api/files/artifact/{quote(rel_path, safe='/')}",
     }
+
+
+# ---- Native Workspace File Browser (/api/files/ws/*) ----
+
+MAX_EDIT_TEXT_BYTES = 1024 * 1024  # 1MB
+
+
+def _workspace_root() -> Path:
+    root = Path(settings.workspace_root_dir)
+    if not root.exists():
+        # Fall back to workspace_work_dir if /workspace is not mounted (e.g. local dev)
+        root = Path(settings.workspace_work_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    return root.resolve()
+
+
+def _resolve_ws_path(rel_path: str, *, allow_root: bool = True, must_exist: bool = True) -> tuple[Path, Path]:
+    base = _workspace_root()
+    clean = (rel_path or "").strip().lstrip("/\\")
+    target = (base / clean).resolve() if clean else base
+    try:
+        if not target.is_relative_to(base):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="허용되지 않은 경로입니다.")
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="허용되지 않은 경로입니다.") from exc
+    if not allow_root and target == base:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="루트 디렉터리는 변경하거나 삭제할 수 없습니다.")
+    if must_exist and not target.exists():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="파일 또는 폴더를 찾을 수 없습니다.")
+    return base, target
+
+
+class WsWriteRequest(BaseModel):
+    path: str = Field(..., min_length=1, max_length=500)
+    content: str = Field(default="", max_length=2_000_000)
+
+
+class WsMkdirRequest(BaseModel):
+    path: str = Field(..., min_length=1, max_length=500)
+
+
+class WsRenameRequest(BaseModel):
+    old_path: str = Field(..., min_length=1, max_length=500)
+    new_path: str = Field(..., min_length=1, max_length=500)
+
+
+@router.get("/ws/list", dependencies=[Depends(require_auth)])
+async def ws_list_dir(path: str = Query(default="")) -> dict:
+    base, target = _resolve_ws_path(path, allow_root=True, must_exist=True)
+    if not target.is_dir():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="디렉터리가 아닙니다.")
+
+    items: list[dict] = []
+    try:
+        entries = list(target.iterdir())
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"폴더를 읽지 못했습니다: {exc}") from exc
+
+    for entry in entries:
+        try:
+            st = entry.stat()
+            is_dir = entry.is_dir()
+        except OSError:
+            continue
+        rel = entry.relative_to(base).as_posix()
+        mime_type = "inode/directory" if is_dir else (mimetypes.guess_type(entry.name)[0] or "application/octet-stream")
+        items.append(
+            {
+                "name": entry.name,
+                "path": rel,
+                "is_dir": is_dir,
+                "size": 0 if is_dir else st.st_size,
+                "mime_type": mime_type,
+                "modified_epoch": int(st.st_mtime),
+            }
+        )
+
+    items.sort(key=lambda x: (not x["is_dir"], x["name"].lower()))
+    rel_cur = "" if target == base else target.relative_to(base).as_posix()
+    return {
+        "root": str(base),
+        "path": rel_cur,
+        "items": items,
+    }
+
+
+@router.get("/ws/read", dependencies=[Depends(require_auth)])
+async def ws_read_file(path: str = Query(..., min_length=1)) -> dict:
+    base, target = _resolve_ws_path(path, allow_root=False, must_exist=True)
+    if not target.is_file():
+        raise HTTPException(status_code=400, detail="파일이 아닙니다.")
+    size = target.stat().st_size
+    if size > MAX_EDIT_TEXT_BYTES:
+        raise HTTPException(status_code=413, detail="1MB 이하 텍스트 파일만 편집기로 열 수 있습니다.")
+    raw = target.read_bytes()
+    if b"\x00" in raw[:4096]:
+        raise HTTPException(status_code=415, detail="바이너리 파일은 텍스트 편집기로 열 수 없습니다.")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        text = raw.decode("utf-8", errors="replace")
+    return {
+        "path": target.relative_to(base).as_posix(),
+        "name": target.name,
+        "size": size,
+        "content": text,
+    }
+
+
+@router.put("/ws/write", dependencies=[Depends(require_auth)])
+async def ws_write_file(payload: WsWriteRequest) -> dict:
+    base, target = _resolve_ws_path(payload.path, allow_root=False, must_exist=False)
+    if target.exists() and target.is_dir():
+        raise HTTPException(status_code=400, detail="디렉터리에는 쓸 수 없습니다.")
+    encoded = payload.content.encode("utf-8")
+    if len(encoded) > MAX_EDIT_TEXT_BYTES:
+        raise HTTPException(status_code=413, detail="최대 1MB까지 저장할 수 있습니다.")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(encoded)
+    return {
+        "ok": True,
+        "path": target.relative_to(base).as_posix(),
+        "size": len(encoded),
+    }
+
+
+@router.post("/ws/mkdir", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_auth)])
+async def ws_mkdir(payload: WsMkdirRequest) -> dict:
+    base, target = _resolve_ws_path(payload.path, allow_root=False, must_exist=False)
+    if target.exists():
+        raise HTTPException(status_code=409, detail="이미 같은 이름의 파일 또는 폴더가 존재합니다.")
+    target.mkdir(parents=True, exist_ok=False)
+    return {"ok": True, "path": target.relative_to(base).as_posix()}
+
+
+@router.post("/ws/rename", dependencies=[Depends(require_auth)])
+async def ws_rename(payload: WsRenameRequest) -> dict:
+    base, src = _resolve_ws_path(payload.old_path, allow_root=False, must_exist=True)
+    _, dst = _resolve_ws_path(payload.new_path, allow_root=False, must_exist=False)
+    if dst.exists():
+        raise HTTPException(status_code=409, detail="대상 이름이 이미 존재합니다.")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    src.rename(dst)
+    return {"ok": True, "old_path": src.relative_to(base).as_posix(), "new_path": dst.relative_to(base).as_posix()}
+
+
+@router.post("/ws/upload", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_auth)])
+async def ws_upload_file(
+    file: UploadFile = File(...),
+    dir: str = Form(default=""),
+) -> dict:
+    base, target_dir = _resolve_ws_path(dir, allow_root=True, must_exist=True)
+    if not target_dir.is_dir():
+        raise HTTPException(status_code=400, detail="업로드 대상이 폴더가 아닙니다.")
+    clean_name = Path(file.filename or "upload.bin").name.strip() or "upload.bin"
+    dest = (target_dir / clean_name).resolve()
+    if not dest.is_relative_to(base):
+        raise HTTPException(status_code=403, detail="허용되지 않은 파일명입니다.")
+
+    total = 0
+    chunks: list[bytes] = []
+    while True:
+        chunk = await file.read(1024 * 256)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="파일 크기는 최대 25MB까지 업로드할 수 있습니다.")
+        chunks.append(chunk)
+    dest.write_bytes(b"".join(chunks))
+    return {"ok": True, "name": clean_name, "path": dest.relative_to(base).as_posix(), "size": total}
+
+
+@router.delete("/ws/item", dependencies=[Depends(require_auth)])
+async def ws_delete_item(path: str = Query(..., min_length=1)) -> dict:
+    base, target = _resolve_ws_path(path, allow_root=False, must_exist=True)
+    try:
+        if target.is_dir():
+            shutil.rmtree(target)
+        else:
+            target.unlink()
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"삭제 실패: {exc}") from exc
+    return {"deleted": True, "path": target.relative_to(base).as_posix()}
+
+
+@router.get("/ws/download", dependencies=[Depends(require_auth)])
+async def ws_download_file(path: str = Query(..., min_length=1)) -> FileResponse:
+    _, target = _resolve_ws_path(path, allow_root=False, must_exist=True)
+    if not target.is_file():
+        raise HTTPException(status_code=400, detail="파일이 아닙니다.")
+    return FileResponse(target, filename=target.name)
