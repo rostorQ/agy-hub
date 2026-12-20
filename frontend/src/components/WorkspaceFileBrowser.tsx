@@ -420,7 +420,7 @@ export function WorkspaceFileBrowser({ refreshSignal, onNotify }: WorkspaceFileB
           value={search}
           onChange={(e) => setSearch(e.target.value)}
           placeholder="현재 폴더 내 검색..."
-          className="ui-input h-9 w-full pl-8 pr-8 text-xs"
+          className="ui-input h-9 w-full pl-8 pr-8 text-[16px] md:text-xs"
         />
         {search && (
           <button
@@ -573,7 +573,7 @@ export function WorkspaceFileBrowser({ refreshSignal, onNotify }: WorkspaceFileB
         disableClose={saving}
       >
         {editing && (
-          <div className="flex h-[70vh] flex-col gap-3">
+          <div className="flex h-[min(65dvh,640px)] flex-col gap-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="truncate font-mono text-[11px] text-slate-500">{editing.path}</p>
               <button

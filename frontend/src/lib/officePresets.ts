@@ -39,11 +39,12 @@ export const EXTERNAL_PRESETS: ExternalPreset[] = [
   { key: "eum_cube", name: "이음큐브", connType: "DB브릿지", defaultEndpoint: "db-bridge://eum_cube", desc: "혜택알리미·생활정보 조회 (queue-db @eum_cube)" },
   { key: "instinct", name: "인스팅트", connType: "DB브릿지", defaultEndpoint: "db-bridge://instinct", desc: "문자·전화 선제 대행 (queue-db @instinct)" },
   { key: "manus", name: "마누스", connType: "DB브릿지", defaultEndpoint: "db-bridge://manus", desc: "클라우드 자율 실행·예약/트리거 (queue-db @manus)" },
+  { key: "email_bridge", name: "이메일 브릿지", connType: "이메일브릿지", defaultEndpoint: "mailto:", desc: "이메일 수신(작업명/워크대상) → 임시보관함 초안 저장 → 답변 자동 수집" },
   { key: "gemini", name: "Gemini", connType: "MCP", defaultEndpoint: "peer://auto", desc: "내부 agy-1/2/3 Direct Peer 자동 라우팅" },
   { key: "custom", name: "커스텀 A2A/MCP", connType: "A2A", defaultEndpoint: "peer://agy-1", desc: "직접 지정하는 내부 Peer 또는 외부 A2A/MCP URL" },
 ];
 
-export const CONN_TYPES: OfficeConnType[] = ["DB브릿지", "MCP", "A2A"];
+export const CONN_TYPES: OfficeConnType[] = ["DB브릿지", "이메일브릿지", "MCP", "A2A"];
 
 export const PEER_QUICK_ENDPOINTS = [
   { label: "자동 선택 (최고 쿼터)", value: "peer://auto" },

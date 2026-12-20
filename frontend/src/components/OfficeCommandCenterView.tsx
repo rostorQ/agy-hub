@@ -34,7 +34,6 @@ import {
   queueApi,
 } from "../lib/queueApi";
 import {
-  A2AStatusResponse,
   OfficeAgent,
   OfficeApprovalItem,
   OfficeArtifact,
@@ -105,7 +104,7 @@ const ALL_STATES: Array<"all" | OfficeTaskState> = [
 
 const OFFICE_DRAFTS_KEY = "agy_hub_office_drafts_v1";
 const VALID_SUB_TABS: OfficeSubTab[] = ["office", "tasks", "queue", "db_bridge", "approvals", "agents", "artifacts"];
-const SUB_TAB_ORDER: OfficeSubTab[] = VALID_SUB_TABS;
+const SUB_TAB_ORDER: OfficeSubTab[] = ["office", "tasks", "approvals", "agents", "artifacts"];
 
 function loadSavedOfficeDrafts(): Record<string, unknown> {
   try {
@@ -174,12 +173,12 @@ export function OfficeCommandCenterView({
   const [newEndpoint, setNewEndpoint] = useState("peer://auto");
   const [creatingAgent, setCreatingAgent] = useState(false);
 
-  // Artifacts & Phase 2/3 state
+  // Artifacts & Guardrails state
   const [selectedArtifactId, setSelectedArtifactId] = useState<string | null>(null);
-  const [a2aStatus, setA2aStatus] = useState<A2AStatusResponse | null>(null);
   const [approvals, setApprovals] = useState<OfficeApprovalItem[]>([]);
   const [guardrailsStatus, setGuardrailsStatus] = useState<OfficeGuardrailsStatus | null>(null);
-  const [runningPipeline, setRunningPipeline] = useState(false);
+  const [dispatchingDirector, setDispatchingDirector] = useState(false);
+  const [attachingMedia, setAttachingMedia] = useState(false);
   const [togglingKillSwitch, setTogglingKillSwitch] = useState(false);
 
   // Universal Work-Order Queue state
@@ -284,13 +283,12 @@ export function OfficeCommandCenterView({
   const loadAll = useCallback(async () => {
     const seq = ++loadSeqRef.current;
     try {
-      const [ag, ed, tk, ar, ap, a2a, gr, qo, qs, tpls] = await Promise.all([
+      const [ag, ed, tk, ar, ap, gr, qo, qs, tpls] = await Promise.all([
         officeApi.getAgents(),
         officeApi.getEdges(),
         officeApi.getTasks(),
         officeApi.getArtifacts(),
         officeApi.getApprovals("pending").catch(() => []),
-        officeApi.getA2AStatus().catch(() => null),
         officeApi.getGuardrailsStatus().catch(() => null),
         queueApi.listOrders().catch(() => []),
         queueApi.getStatus().catch(() => null),
@@ -307,7 +305,6 @@ export function OfficeCommandCenterView({
       setWorkflowTemplates(tpls);
       onPendingCountChange?.(ap.length);
       if (qs) setQueueStatusInfo(qs);
-      if (a2a) setA2aStatus(a2a);
       if (gr) setGuardrailsStatus(gr);
       setSelectedTaskId((prev) => prev ?? (tk[0]?.id ?? null));
       setSelectedArtifactId((prev) => prev ?? (ar[0]?.id ?? null));
@@ -577,32 +574,6 @@ export function OfficeCommandCenterView({
     }
   };
 
-  const handleRunA2APipeline = async (forceMode: "auto" | "peer" | "mock" | "a2a") => {
-    if (!taskPrompt.trim() || runningPipeline) return;
-    const cleanTitle = taskTitle.trim() || taskPrompt.trim().slice(0, 48);
-    setRunningPipeline(true);
-    try {
-      const res = await officeApi.runA2APipeline({
-        title: cleanTitle,
-        prompt: taskPrompt.trim(),
-        require_approval: taskRequireApproval,
-        force_mode: forceMode,
-      });
-      setTaskTitle("");
-      setTaskPrompt("");
-      setSelectedTaskId(res.task_id);
-      await loadAll();
-      onNotify(
-        `A2A 파이프라인 시작 (${res.mode.toUpperCase()})`,
-        `Collector → Writer · ${cleanTitle}`
-      );
-    } catch (err) {
-      onNotify("A2A 파이프라인 실패", err instanceof Error ? err.message : String(err), "error");
-    } finally {
-      setRunningPipeline(false);
-    }
-  };
-
   const handleCopyArtifact = async (content: string) => {
     try {
       await navigator.clipboard.writeText(content);
@@ -675,6 +646,45 @@ export function OfficeCommandCenterView({
       await loadAll();
     } catch (err) {
       onNotify("삭제 실패", err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const handleDirectorDispatch = async () => {
+    if (!taskPrompt.trim() || dispatchingDirector) return;
+    setDispatchingDirector(true);
+    try {
+      const res = await officeApi.directorAutoDispatch({
+        prompt: taskPrompt.trim(),
+        title: taskTitle.trim(),
+        require_approval: taskRequireApproval,
+        auto_synthesize: true,
+      });
+      setTaskTitle("");
+      setTaskPrompt("");
+      const summary = res.steps.map((s) => `${s.agent_name}`).join(" → ");
+      onNotify(
+        `총괄 자동 배분 완료 (${res.steps.length}단계)`,
+        `${summary} (${res.created_tasks.length}건 즉시 실행 · ${res.created_orders.length}건 DAG 등록)`
+      );
+      await loadAll();
+    } catch (err) {
+      onNotify("총괄 자동 배분 실패", err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setDispatchingDirector(false);
+    }
+  };
+
+  const handleAttachArtifactMedia = async (artifactId: string, file: File | null) => {
+    if (!file || attachingMedia) return;
+    setAttachingMedia(true);
+    try {
+      const updated = await officeApi.attachArtifactMedia(artifactId, file);
+      setArtifacts((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
+      onNotify("미디어 첨부 완료", `${file.name} 파일이 산출물에 연결되었습니다.`);
+    } catch (err) {
+      onNotify("미디어 첨부 실패", err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setAttachingMedia(false);
     }
   };
 
@@ -899,28 +909,24 @@ export function OfficeCommandCenterView({
           {(
             [
               { id: "office", label: "오피스", icon: LayoutGrid },
-              { id: "tasks", label: "작업 큐", icon: ListTodo, count: tasks.filter((t) => t.state === "working").length },
               {
-                id: "queue",
-                label: "공용 큐",
-                icon: Inbox,
-                count: workOrders.filter((o) => o.status === "pending" || o.status === "working" || o.status === "blocked").length,
-              },
-              {
-                id: "db_bridge",
-                label: "DB 브릿지",
-                icon: Database,
-                count: workOrders.filter(
-                  (o) => o.role_tag.toLowerCase() !== "general" && (o.status === "pending" || o.status === "working")
-                ).length,
+                id: "tasks",
+                label: "작업/큐",
+                icon: ListTodo,
+                count:
+                  tasks.filter((t) => t.state === "working").length +
+                  workOrders.filter((o) => o.status === "pending" || o.status === "working" || o.status === "blocked").length,
               },
               { id: "approvals", label: "결재함", icon: ClipboardCheck, count: approvals.length, warn: true },
               { id: "agents", label: "에이전트", icon: Bot, count: agents.length },
               { id: "artifacts", label: "산출물", icon: FileText, count: artifacts.length },
             ] as const
-          ).map((tab) => {
+          ).map((tab, idx) => {
             const Icon = tab.icon;
-            const active = subTab === tab.id;
+            const active =
+              tab.id === "tasks"
+                ? subTab === "tasks" || subTab === "queue" || subTab === "db_bridge"
+                : subTab === tab.id;
             const count = "count" in tab ? tab.count : 0;
             const isWarn = "warn" in tab && tab.warn && count > 0;
             return (
@@ -929,7 +935,7 @@ export function OfficeCommandCenterView({
                 type="button"
                 role="tab"
                 aria-selected={active}
-                title={`${tab.label} (단축키 ${SUB_TAB_ORDER.indexOf(tab.id) + 1})`}
+                title={`${tab.label} (단축키 ${idx + 1})`}
                 onClick={() => setSubTab(tab.id)}
                 className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition ${
                   active
@@ -957,6 +963,57 @@ export function OfficeCommandCenterView({
           })}
         </div>
       </div>
+
+      {(subTab === "tasks" || subTab === "queue" || subTab === "db_bridge") && (
+        <div className="flex flex-wrap items-center gap-1.5 rounded-2xl border border-slate-200 bg-white px-3 py-2 shadow-sm">
+          {(
+            [
+              { id: "tasks", label: "오피스 작업", icon: ListTodo, count: tasks.filter((t) => t.state === "working").length },
+              {
+                id: "queue",
+                label: "공용 큐 (DAG)",
+                icon: Inbox,
+                count: workOrders.filter((o) => o.status === "pending" || o.status === "working" || o.status === "blocked").length,
+              },
+              {
+                id: "db_bridge",
+                label: "이메일 · DB 브릿지",
+                icon: Database,
+                count: workOrders.filter(
+                  (o) => o.role_tag.toLowerCase() !== "general" && (o.status === "pending" || o.status === "working")
+                ).length,
+              },
+            ] as const
+          ).map((item) => {
+            const Icon = item.icon;
+            const active = subTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setSubTab(item.id)}
+                className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition ${
+                  active
+                    ? "bg-[#2563EB] text-white shadow-sm"
+                    : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5" />
+                <span>{item.label}</span>
+                {item.count > 0 && (
+                  <span
+                    className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] ${
+                      active ? "bg-white/20 text-white" : "bg-white text-slate-700"
+                    }`}
+                  >
+                    {item.count}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       {loadError && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800">
@@ -1200,74 +1257,16 @@ export function OfficeCommandCenterView({
                 </button>
                 <button
                   type="button"
-                  disabled={runningPipeline || !taskPrompt.trim()}
-                  onClick={() =>
-                    void handleRunA2APipeline(
-                      (a2aStatus?.direct_peers?.length ?? 0) > 0
-                        ? "peer"
-                        : a2aStatus?.collector.online && a2aStatus?.writer.online
-                        ? "a2a"
-                        : "auto"
-                    )
-                  }
-                  className="inline-flex flex-1 shrink-0 items-center justify-center gap-1.5 rounded-xl bg-[#0D9488] px-3.5 py-2 text-xs font-semibold text-white hover:bg-teal-700 disabled:opacity-50 sm:flex-none"
-                  title="OAuth Peer(agy-2→agy-3) 또는 A2A 2단계 수집→작성 파이프라인 실행 (API 키 불필요)"
+                  disabled={dispatchingDirector || !taskPrompt.trim()}
+                  onClick={() => void handleDirectorDispatch()}
+                  className="inline-flex flex-1 shrink-0 items-center justify-center gap-1.5 rounded-xl bg-[#2563EB] px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 sm:flex-none"
+                  title="복합 지시(조사·예약·이미지·노래·정리)를 총괄이 담당 에이전트별로 자동 분배하고 취합합니다"
                 >
-                  <Play className="h-3.5 w-3.5" />
-                  {runningPipeline ? "실행 중..." : "수집→작성 파이프라인"}
+                  <Sparkles className="h-3.5 w-3.5" />
+                  {dispatchingDirector ? "배분 중..." : "총괄 자동 배분"}
                 </button>
               </div>
             </div>
-            {a2aStatus && (
-              <div className="flex flex-wrap items-center gap-2 border-t border-slate-100 pt-2 text-[11px] text-slate-600">
-                <span className="font-semibold text-slate-700">연동 상태 (API 키 불필요):</span>
-                <span
-                  className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono ${
-                    (a2aStatus.direct_peers?.length ?? 0) > 0
-                      ? "bg-emerald-50 text-emerald-700"
-                      : "bg-slate-100 text-slate-500"
-                  }`}
-                >
-                  <span
-                    className={`h-1.5 w-1.5 rounded-full ${
-                      (a2aStatus.direct_peers?.length ?? 0) > 0 ? "bg-emerald-500" : "bg-slate-400"
-                    }`}
-                  />
-                  OAuth Peer{" "}
-                  {(a2aStatus.direct_peers?.length ?? 0) > 0
-                    ? `(${a2aStatus.direct_peers?.join(", ")})`
-                    : "미연결"}
-                </span>
-                <span
-                  className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono ${
-                    a2aStatus.collector.online
-                      ? "bg-emerald-50 text-emerald-700"
-                      : "bg-slate-100 text-slate-500"
-                  }`}
-                >
-                  <span
-                    className={`h-1.5 w-1.5 rounded-full ${
-                      a2aStatus.collector.online ? "bg-emerald-500" : "bg-slate-400"
-                    }`}
-                  />
-                  Collector {a2aStatus.collector.online ? "온라인" : "오프라인"}
-                </span>
-                <span
-                  className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono ${
-                    a2aStatus.writer.online
-                      ? "bg-emerald-50 text-emerald-700"
-                      : "bg-slate-100 text-slate-500"
-                  }`}
-                >
-                  <span
-                    className={`h-1.5 w-1.5 rounded-full ${
-                      a2aStatus.writer.online ? "bg-emerald-500" : "bg-slate-400"
-                    }`}
-                  />
-                  Writer {a2aStatus.writer.online ? "온라인" : "오프라인"}
-                </span>
-              </div>
-            )}
           </form>
 
           {/* A2A state filters */}
@@ -1288,9 +1287,9 @@ export function OfficeCommandCenterView({
             ))}
           </div>
 
-          <div className="grid gap-4 lg:grid-cols-3">
+          <div className="grid items-start gap-4 lg:grid-cols-3">
             {/* Task list */}
-            <div className="space-y-2 lg:col-span-2">
+            <div className="min-w-0 space-y-2 lg:col-span-2">
               {filteredTasks.length === 0 ? (
                 <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center text-xs text-slate-500">
                   조건에 맞는 작업이 없습니다. 상단 입력바에서 새 작업을 제출해 보세요.
@@ -1388,7 +1387,7 @@ export function OfficeCommandCenterView({
             </div>
 
             {/* Event timeline & draft preview */}
-            <div className="space-y-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+            <div className="min-w-0 space-y-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm lg:sticky lg:top-4 lg:max-h-[calc(100dvh-9rem)] lg:overflow-y-auto">
               {(() => {
                 const selTask = tasks.find((tk) => tk.id === selectedTaskId);
                 if (!selTask?.draft_output) return null;
@@ -1545,7 +1544,7 @@ export function OfficeCommandCenterView({
           {/* Compact Top Summary + Filter + Search + Add CTA */}
           {(() => {
             const isDbBridgeAgent = (a: OfficeAgent) =>
-              a.conn_type === "DB브릿지" || a.conn_type === "브릿지" || a.conn_type === "커넥터";
+              a.conn_type === "DB브릿지" || a.conn_type === "이메일브릿지" || a.conn_type === "브릿지" || a.conn_type === "커넥터";
             const activeCnt = agents.filter((a) => a.enabled).length;
             const dbCnt = agents.filter(isDbBridgeAgent).length;
             const internalCnt = agents.length - dbCnt;
@@ -1623,7 +1622,10 @@ export function OfficeCommandCenterView({
                       const u = usageByAgentId.get(a.id);
                       const barColor =
                         !u ? "#0D9488" : u.usage_pct >= 100 ? "#DC2626" : u.usage_pct >= 80 ? "#D97706" : "#0D9488";
-                      const connBadgeStyle = isDb
+                      const isEmail = a.conn_type === "이메일브릿지";
+                      const connBadgeStyle = isEmail
+                        ? "bg-amber-50 text-amber-800 ring-1 ring-amber-200"
+                        : isDb
                         ? "bg-blue-50 text-[#2563EB] ring-1 ring-blue-200"
                         : a.conn_type === "MCP"
                         ? "bg-teal-50 text-[#0D9488] ring-1 ring-teal-200"
@@ -1653,7 +1655,7 @@ export function OfficeCommandCenterView({
                                 />
                                 <h3 className="truncate text-sm font-bold text-slate-900">{a.name}</h3>
                                 <span className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${connBadgeStyle}`}>
-                                  {isDb ? "DB브릿지" : a.conn_type}
+                                  {isEmail ? "이메일브릿지" : isDb ? "DB브릿지" : a.conn_type}
                                 </span>
                               </div>
                               <p className="mt-1 text-xs font-medium text-slate-600">{a.role}</p>
@@ -1777,21 +1779,23 @@ export function OfficeCommandCenterView({
                 <p className="text-xs font-bold text-slate-700">1. 연결 프리셋 선택</p>
                 <div className="space-y-2">
                   <div>
-                    <span className="mb-1 block text-[11px] font-medium text-[#2563EB]">외부 AI (DB브릿지 · 자동 큐 연동)</span>
+                    <span className="mb-1 block text-[11px] font-medium text-[#2563EB]">외부 AI (DB브릿지 · 이메일브릿지)</span>
                     <div className="flex flex-wrap gap-1.5">
-                      {EXTERNAL_PRESETS.filter((p) => p.connType === "DB브릿지").map((p) => (
+                      {EXTERNAL_PRESETS.filter((p) => p.connType === "DB브릿지" || p.connType === "이메일브릿지").map((p) => (
                         <button
                           key={p.key}
                           type="button"
                           onClick={() => {
                             setNewPresetKey(p.key);
-                            setNewConnType("DB브릿지");
+                            setNewConnType(p.connType);
                             setNewEndpoint(p.defaultEndpoint);
                             setNewName(`${p.name} · ${newRole}`);
                           }}
                           className={`rounded-full px-3 py-1.5 text-xs font-semibold transition ${
                             newPresetKey === p.key
                               ? "bg-[#2563EB] text-white shadow-sm"
+                              : p.connType === "이메일브릿지"
+                              ? "border border-amber-200 bg-amber-50/70 text-amber-900 hover:bg-amber-100"
                               : "border border-blue-200 bg-blue-50/60 text-blue-800 hover:bg-blue-100"
                           }`}
                         >
@@ -1803,7 +1807,7 @@ export function OfficeCommandCenterView({
                   <div>
                     <span className="mb-1 block text-[11px] font-medium text-teal-700">내부 에이전트 (OAuth Direct Peer / 커스텀 A2A)</span>
                     <div className="flex flex-wrap gap-1.5">
-                      {EXTERNAL_PRESETS.filter((p) => p.connType !== "DB브릿지").map((p) => (
+                      {EXTERNAL_PRESETS.filter((p) => p.connType !== "DB브릿지" && p.connType !== "이메일브릿지").map((p) => (
                         <button
                           key={p.key}
                           type="button"
@@ -1837,7 +1841,7 @@ export function OfficeCommandCenterView({
                       type="button"
                       onClick={() => {
                         setNewRole(rt.role);
-                        if (newConnType !== "DB브릿지") {
+                        if (newConnType !== "DB브릿지" && newConnType !== "이메일브릿지") {
                           setNewConnType(rt.defaultConn);
                         }
                       }}
@@ -1918,10 +1922,10 @@ export function OfficeCommandCenterView({
         </div>
       )}
 
-      {/* 5) ARTIFACTS */}
+      {/* 5) ARTIFACTS (independent 2-pane desktop scroll + mobile view swap) */}
       {subTab === "artifacts" && (
-        <div className="grid gap-4 lg:grid-cols-3">
-          <div className="space-y-2">
+        <div className="grid items-start gap-4 lg:grid-cols-3">
+          <div className={`min-w-0 space-y-2 lg:max-h-[calc(100dvh-9rem)] lg:overflow-y-auto lg:pr-1 ${selectedArtifact ? "hidden lg:block" : "block"}`}>
             {artifacts.length === 0 ? (
               <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center text-xs text-slate-500">
                 완료된 작업의 산출물이 여기에 아카이브됩니다.
@@ -1946,14 +1950,30 @@ export function OfficeCommandCenterView({
                     <p className="mt-1 text-xs text-slate-500">
                       {ag ? ag.name : "에이전트"} · task {art.task_id}
                     </p>
-                    <p className="mt-0.5 font-mono text-[11px] text-slate-400">{art.created_at}</p>
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono text-[11px] text-slate-400">{art.created_at}</span>
+                      {(art.media_items?.length ?? 0) > 0 && (
+                        <span className="rounded-full bg-blue-50 px-2 py-0.5 text-[10px] font-semibold text-[#2563EB]">
+                          미디어 {art.media_items?.length}건
+                        </span>
+                      )}
+                    </div>
                   </button>
                 );
               })
             )}
           </div>
 
-          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-2">
+          <div className={`min-w-0 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm md:p-5 lg:sticky lg:top-4 lg:col-span-2 lg:max-h-[calc(100dvh-9rem)] lg:overflow-y-auto ${selectedArtifact ? "block" : "hidden lg:block"}`}>
+            {selectedArtifact && (
+              <button
+                type="button"
+                onClick={() => setSelectedArtifactId(null)}
+                className="mb-3 inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 lg:hidden"
+              >
+                ← 산출물 목록으로
+              </button>
+            )}
             {!selectedArtifact ? (
               <p className="text-xs text-slate-400">좌측 목록에서 산출물을 선택하면 미리보기가 표시됩니다.</p>
             ) : (
@@ -1966,6 +1986,21 @@ export function OfficeCommandCenterView({
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
+                    <label className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-medium text-[#2563EB] hover:bg-blue-100">
+                      <Plus className="h-3.5 w-3.5" />
+                      {attachingMedia ? "첨부 중..." : "미디어 첨부"}
+                      <input
+                        type="file"
+                        accept="image/*,audio/*,video/*"
+                        className="hidden"
+                        disabled={attachingMedia}
+                        onChange={(e) => {
+                          const f = e.target.files?.[0] ?? null;
+                          e.target.value = "";
+                          void handleAttachArtifactMedia(selectedArtifact.id, f);
+                        }}
+                      />
+                    </label>
                     <button
                       type="button"
                       onClick={() => void handleCopyArtifact(selectedArtifact.content)}
@@ -2003,6 +2038,52 @@ export function OfficeCommandCenterView({
                     </button>
                   </div>
                 </div>
+                {(selectedArtifact.media_items?.length ?? 0) > 0 && (
+                  <div className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50/70 p-3.5">
+                    <p className="text-xs font-bold text-slate-700">
+                      미디어 미리보기 · 재생 ({selectedArtifact.media_items?.length}건)
+                    </p>
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      {selectedArtifact.media_items?.map((m, idx) => (
+                        <div
+                          key={`${m.url}-${idx}`}
+                          className="overflow-hidden rounded-xl border border-slate-200 bg-white p-2.5 shadow-sm"
+                        >
+                          {m.kind === "image" && (
+                            <a href={m.url} target="_blank" rel="noreferrer" className="block">
+                              <img
+                                src={m.url}
+                                alt={m.label}
+                                loading="lazy"
+                                className="max-h-56 w-full rounded-lg bg-slate-100 object-contain"
+                              />
+                            </a>
+                          )}
+                          {m.kind === "audio" && (
+                            <audio controls preload="metadata" src={m.url} className="w-full" />
+                          )}
+                          {m.kind === "video" && (
+                            <video controls preload="metadata" src={m.url} className="max-h-56 w-full rounded-lg bg-black" />
+                          )}
+                          <div className="mt-2 flex items-center justify-between gap-2 text-[11px]">
+                            <span className="truncate font-medium text-slate-700" title={m.label}>
+                              {m.label}
+                            </span>
+                            <a
+                              href={m.url}
+                              download
+                              target="_blank"
+                              rel="noreferrer"
+                              className="shrink-0 font-semibold text-[#2563EB] hover:underline"
+                            >
+                              다운로드
+                            </a>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
                 <div className="text-slate-800">
                   <RichBody body={selectedArtifact.content} format="markdown" />
                 </div>

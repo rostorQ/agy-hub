@@ -1,6 +1,6 @@
 import { requestJson } from "./api";
 
-export type OfficeConnType = "A2A" | "MCP" | "DB브릿지" | "브릿지" | "커넥터";
+export type OfficeConnType = "A2A" | "MCP" | "DB브릿지" | "이메일브릿지" | "브릿지" | "커넥터";
 export type OfficeAgentStatus = "idle" | "working" | "input-required" | "paused" | "failed";
 export type OfficeTaskState =
   | "submitted"
@@ -56,6 +56,12 @@ export interface OfficeTaskEvent {
   created_at: string;
 }
 
+export interface OfficeMediaItem {
+  kind: "image" | "audio" | "video";
+  label: string;
+  url: string;
+}
+
 export interface OfficeArtifact {
   id: string;
   task_id: string;
@@ -63,6 +69,7 @@ export interface OfficeArtifact {
   title: string;
   mime_type: string;
   content: string;
+  media_items?: OfficeMediaItem[];
   created_at: string;
 }
 
@@ -119,21 +126,6 @@ export interface OfficeGuardrailsStatus {
   agents: OfficeAgentUsageItem[];
 }
 
-export interface A2AAgentProbe {
-  url: string;
-  online: boolean;
-  name: string;
-  error: string | null;
-}
-
-export interface A2AStatusResponse {
-  auth_mode?: string;
-  direct_peers?: string[];
-  use_mock_agents: boolean;
-  collector: A2AAgentProbe;
-  writer: A2AAgentProbe;
-}
-
 export const officeApi = {
   getAgents: () => officeFetch<OfficeAgent[]>("/agents"),
   createAgent: (body: {
@@ -188,11 +180,6 @@ export const officeApi = {
       `/approvals/${encodeURIComponent(approvalId)}/reject`,
       { method: "POST", body: JSON.stringify({ reviewer_note: reviewerNote }) }
     ),
-  decideApproval: (taskId: string, action: "approve" | "request_edits", comment = "") =>
-    officeFetch<{ id: string; state: OfficeTaskState; artifact?: OfficeArtifact | null }>(
-      `/approvals/${encodeURIComponent(taskId)}/decision`,
-      { method: "POST", body: JSON.stringify({ action, comment }) }
-    ),
 
   getGuardrailsStatus: () => officeFetch<OfficeGuardrailsStatus>("/guardrails/status"),
   updateAgentQuota: (
@@ -232,15 +219,44 @@ export const officeApi = {
     `/api/office/artifacts/${encodeURIComponent(id)}/download?format=${format}`,
   deleteArtifact: (id: string) =>
     officeFetch<{ ok: boolean; id: string }>(`/artifacts/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  attachArtifactMedia: async (artifactId: string, file: File): Promise<OfficeArtifact> => {
+    const fd = new FormData();
+    fd.append("file", file);
+    const res = await fetch(`/api/office/artifacts/${encodeURIComponent(artifactId)}/attach-media`, {
+      method: "POST",
+      body: fd,
+      credentials: "include",
+    });
+    if (!res.ok) {
+      const txt = await res.text();
+      throw new Error(txt || `HTTP ${res.status}`);
+    }
+    return (await res.json()) as OfficeArtifact;
+  },
 
-  getA2AStatus: () => officeFetch<A2AStatusResponse>("/a2a/status"),
-  runA2APipeline: (body: {
+  directorAutoDispatch: (body: {
     prompt: string;
     title?: string;
     require_approval?: boolean;
-    force_mode?: "auto" | "peer" | "mock" | "a2a";
+    auto_synthesize?: boolean;
   }) =>
-    officeFetch<{ task_id: string; id: string; state: OfficeTaskState; mode: string }>("/tasks/run", {
+    officeFetch<{
+      plan_id: string;
+      strategy: string;
+      steps: Array<{
+        index: number;
+        intent: string;
+        title: string;
+        agent_id: string;
+        agent_name: string;
+        agent_role: string;
+        conn_type: string;
+        depends_on: number[];
+        work_order_id?: string;
+      }>;
+      created_tasks: Array<{ id: string; title: string; agent_id: string; agent_name: string }>;
+      created_orders: Array<{ id: string; title: string; status: string }>;
+    }>("/director/dispatch", {
       method: "POST",
       body: JSON.stringify(body),
     }),

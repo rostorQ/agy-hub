@@ -17,7 +17,7 @@ from app.guardrails import guardrails
 from app.peer_direct import start_peer_sync, stop_peer_sync
 from app.queue_db import queue_db
 from app.queue_sync import handle_pg_queue_notify
-from app.routers import agy, api_keys, auth, bridges, delegate, files, messages, office, ops, push, rules, system, topics, work_orders
+from app.routers import agy, api_keys, auth, delegate, files, messages, office, ops, push, rules, system, topics, work_orders
 from app.webpush import ensure_vapid_keys
 
 logging.basicConfig(
@@ -27,15 +27,16 @@ logging.basicConfig(
 
 
 async def _background_sweeper_loop() -> None:
-    """Periodic 30s sweeper for expired queue leases & overdue bridge handoffs."""
-    from app.adapters.bridge_adapters import expire_overdue_handoffs
+    """Periodic 30s sweeper for expired queue leases and Email Bridge Drafts."""
+    from app.email_bridge import is_email_bridge_configured, sync_email_bridge
     from app.routers.work_orders import reclaim_expired_leases
 
     while True:
         try:
             await asyncio.sleep(30.0)
             await reclaim_expired_leases()
-            await expire_overdue_handoffs()
+            if is_email_bridge_configured():
+                await sync_email_bridge()
         except asyncio.CancelledError:
             break
         except Exception as exc:
@@ -109,7 +110,6 @@ app.include_router(push.router)
 app.include_router(files.router)
 app.include_router(agy.router)
 app.include_router(office.router)
-app.include_router(bridges.router)
 app.include_router(delegate.router)
 app.include_router(work_orders.router)
 app.include_router(ops.router)

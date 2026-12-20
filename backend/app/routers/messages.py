@@ -577,7 +577,6 @@ async def delete_message(message_id: int) -> dict:
 
 
 @router.get("/events", dependencies=[Depends(require_auth)])
-@router.get("/events/stream", dependencies=[Depends(require_auth)])
 async def sse_events() -> StreamingResponse:
     return StreamingResponse(
         broker.subscribe(),

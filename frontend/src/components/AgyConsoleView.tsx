@@ -1012,9 +1012,9 @@ export function AgyConsoleView({
         </Button>
       </div>
 
-      {/* 2-Column Layout: Mobile/Tablet uses compact inline worker pills; Desktop xl+ shows Right 4-col panel */}
-      <div className="grid items-start gap-4 md:gap-6 xl:grid-cols-12">
-        <div className="min-w-0 space-y-4 md:space-y-6 xl:col-span-8">
+      {/* 2-Column Layout: Mobile uses inline worker pills; Desktop lg+ shows Right sticky 4-col panel */}
+      <div className="grid items-start gap-4 md:gap-5 lg:grid-cols-12">
+        <div className="min-w-0 space-y-4 md:space-y-5 lg:col-span-8">
           {/* Command Composer Card (with file drag-and-drop) */}
           <div
             onDragOver={handleComposerDragOver}
@@ -1066,7 +1066,7 @@ export function AgyConsoleView({
             </div>
 
             {/* Compact 1-line Worker Picker Pills (Mobile & Tablet < xl) */}
-            <div className="no-scrollbar -mx-1 mb-3 flex items-center gap-1.5 overflow-x-auto px-1 pb-0.5 xl:hidden">
+            <div className="no-scrollbar -mx-1 mb-3 flex items-center gap-1.5 overflow-x-auto px-1 pb-0.5 lg:hidden">
               <button
                 type="button"
                 onClick={() => setTargetWorker("any")}
@@ -1856,10 +1856,10 @@ export function AgyConsoleView({
           </div>
         </div>
 
-        {/* Target Agy Workers: Compact sticky right panel on xl+ only (mobile/tablet uses inline pills above) */}
+        {/* Target Agy Workers: Compact sticky right panel on lg+ with independent scroll */}
         <Card
           as="aside"
-          className="hidden min-w-0 xl:sticky xl:top-6 xl:col-span-4 xl:block"
+          className="hidden min-w-0 lg:sticky lg:top-4 lg:col-span-4 lg:block lg:max-h-[calc(100dvh-5.5rem)] lg:overflow-y-auto"
         >
           <CardHeader
             title="워커 선택"

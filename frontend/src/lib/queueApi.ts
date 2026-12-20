@@ -176,4 +176,36 @@ export const queueApi = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+
+  getEmailBridgeStatus: () =>
+    queueFetch<{
+      enabled: boolean;
+      configured: boolean;
+      imap_host: string;
+      imap_port: number;
+      imap_user: string;
+      drafts_folder: string;
+      inbox_folder: string;
+      answer_marker: string;
+      recent_deliveries: Array<{
+        id: string;
+        order_id: string;
+        direction: string;
+        external_ref: string;
+        status: string;
+        payload: Record<string, unknown>;
+        created_at: string;
+      }>;
+    }>("/email-bridge/status"),
+
+  syncEmailBridge: () =>
+    queueFetch<{
+      ok: boolean;
+      configured: boolean;
+      drafts_folder?: string;
+      created_from_inbox: number;
+      completed_from_drafts: number;
+      created_ids?: string[];
+      completed_ids?: string[];
+    }>("/email-bridge/sync", { method: "POST" }),
 };

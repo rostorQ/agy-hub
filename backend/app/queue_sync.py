@@ -1,11 +1,11 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import logging
 from typing import Any
 import uuid
 
-from app.adapters.bridge_adapters import EXTERNAL_BRIDGE_REGISTRY
 from app.config import settings
 from app.db import get_db
 from app.events import broker
@@ -13,6 +13,26 @@ from app.guardrails import detect_action_risk
 from app.queue_db import queue_db
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ExternalAgentMeta:
+    slug: str
+    display_name: str
+    default_scope: str
+
+
+EXTERNAL_BRIDGE_REGISTRY: dict[str, ExternalAgentMeta] = {
+    "pickle": ExternalAgentMeta("pickle", "피클 (Pickle)", "전화 · 예약 · 일정 조율"),
+    "adot_all": ExternalAgentMeta("adot_all", "에이닷올 (SKT)", "전화 대신 걸기 · 공공 증명서 · KTX"),
+    "adotall": ExternalAgentMeta("adot_all", "에이닷올 (SKT)", "전화 대신 걸기 · 공공 증명서 · KTX"),
+    "eum_cube": ExternalAgentMeta("eum_cube", "이음큐브 (KT)", "혜택알리미 · 생활정보 조회"),
+    "eumcube": ExternalAgentMeta("eum_cube", "이음큐브 (KT)", "혜택알리미 · 생활정보 조회"),
+    "instinct": ExternalAgentMeta("instinct", "인스팅트 (Instinct)", "문자 · 전화 선제 대행"),
+    "bird": ExternalAgentMeta("bird", "버드 (네이버)", "네이버 쇼핑 · 예약 · 지도 · 캘린더 · 메일"),
+    "muse": ExternalAgentMeta("muse", "뮤즈 (Meta)", "Zapier · 외부 앱 커넥터 · 백그라운드 VM"),
+    "manus": ExternalAgentMeta("manus", "마누스 (Manus)", "클라우드 자율 실행 · 예약/트리거"),
+}
 
 
 def is_external_queue_agent(agent: dict[str, Any]) -> tuple[bool, str]:
@@ -25,10 +45,14 @@ def is_external_queue_agent(agent: dict[str, Any]) -> tuple[bool, str]:
 
     if preset in EXTERNAL_BRIDGE_REGISTRY:
         return True, EXTERNAL_BRIDGE_REGISTRY[preset].slug
-    if conn_type in ("DB브릿지", "브릿지", "커넥터"):
+    if conn_type in ("DB브릿지", "이메일브릿지", "브릿지", "커넥터"):
         slug = preset or str(agent.get("id") or "external").strip().lower()
         return True, slug
     return False, ""
+
+
+def is_email_bridge_agent(agent: dict[str, Any]) -> bool:
+    return str(agent.get("conn_type") or "").strip() == "이메일브릿지" or str(agent.get("endpoint") or "").strip().startswith("mailto:")
 
 
 async def enqueue_external_work_order(
@@ -43,6 +67,8 @@ async def enqueue_external_work_order(
     input_files: list[str] | None = None,
     require_approval: bool = False,
     revision_key: str = "",
+    save_email_draft: bool = False,
+    email_to: str = "",
 ) -> dict[str, Any]:
     """Automatically enqueue an external agent request into the dedicated queue-db."""
     from app.routers.work_orders import _log_event, _row_to_order, _sync_order_file
@@ -120,6 +146,20 @@ async def enqueue_external_work_order(
     row = await queue_db.fetch_one("SELECT * FROM work_orders WHERE id = ?", (order_id,))
     order = _row_to_order(row)  # type: ignore[arg-type]
     _sync_order_file(order)
+
+    if save_email_draft:
+        from app.email_bridge import send_work_order_email
+
+        mail_res = await send_work_order_email(
+            order_id=order_id,
+            title=clean_title,
+            role_tag=order["role_tag"],
+            prompt=prompt.strip(),
+            input_files=files,
+            to_addr=email_to,
+        )
+        order["email_dispatch"] = mail_res
+
     await broker.publish(
         "queue.created",
         {"id": order_id, "status": "pending", "role_tag": order["role_tag"], "source_id": source_id},
@@ -460,6 +500,16 @@ async def _sync_order_to_office_task(
                 "title": artifact_created["title"],
                 "mime_type": artifact_created["mime_type"],
             },
+        )
+    if next_state == "completed":
+        from app.routers.office import dispatch_downstream_edges
+
+        await dispatch_downstream_edges(
+            task_id,
+            task.get("agent_id"),
+            task["title"],
+            result_md,
+            artifact=artifact_created,
         )
 
 

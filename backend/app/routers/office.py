@@ -8,12 +8,11 @@ import re
 from typing import Any
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
 import html as html_lib
 from urllib.parse import quote
 from pydantic import BaseModel, Field
 
-from app.a2a_client import A2AClientError, AsyncA2AClient
 from app.adapters import default_adapter
 from app.config import settings
 from app.db import get_db
@@ -26,11 +25,12 @@ from app.guardrails import (
     estimate_tokens,
     guardrails,
 )
-from app.peer_direct import _peer_request, _pick_best_peer, parse_peer_nodes
 from app.queue_sync import (
     cancel_linked_work_order,
     enqueue_external_work_order,
+    is_email_bridge_agent,
     is_external_queue_agent,
+    mark_linked_work_order_completed,
     sync_approval_resolution_to_queue,
 )
 from app.security import require_auth
@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/office", tags=["office"], dependencies=[Depends(require_auth)])
 
-VALID_CONN_TYPES = {"A2A", "MCP", "DB브릿지", "브릿지", "커넥터"}
+VALID_CONN_TYPES = {"A2A", "MCP", "DB브릿지", "이메일브릿지", "브릿지", "커넥터"}
 VALID_AGENT_STATUSES = {"idle", "working", "input-required", "paused", "failed"}
 VALID_TASK_STATES = {"submitted", "working", "input-required", "completed", "failed", "paused"}
 SAFE_FILENAME_RE = re.compile(r"[^a-zA-Z0-9가-힣._-]+")
@@ -163,14 +163,65 @@ def _row_to_event(r: Any) -> dict[str, Any]:
     }
 
 
+_MEDIA_IMG_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"}
+_MEDIA_AUD_EXTS = {".mp3", ".wav", ".ogg", ".m4a", ".flac", ".aac"}
+_MEDIA_VID_EXTS = {".mp4", ".webm", ".mov"}
+_MD_MEDIA_RE = re.compile(r"!?\[([^\]]*)\]\(([^)\s]+)\)")
+_BARE_MEDIA_URL_RE = re.compile(
+    r"(?<!\()(?:https?://[^\s<>'\")\]]+|/api/files/(?:upload|work|download)/[^\s<>'\")\]]+)",
+    re.IGNORECASE,
+)
+
+
+def _classify_media_url(url: str) -> str | None:
+    clean = url.split("?", 1)[0].split("#", 1)[0].lower()
+    for ext in _MEDIA_IMG_EXTS:
+        if clean.endswith(ext):
+            return "image"
+    for ext in _MEDIA_AUD_EXTS:
+        if clean.endswith(ext):
+            return "audio"
+    for ext in _MEDIA_VID_EXTS:
+        if clean.endswith(ext):
+            return "video"
+    return None
+
+
+def _extract_media_items(content: str) -> list[dict[str, str]]:
+    text = content or ""
+    items: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    for m in _MD_MEDIA_RE.finditer(text):
+        label = (m.group(1) or "").strip()
+        url = (m.group(2) or "").strip()
+        kind = _classify_media_url(url)
+        if kind and url not in seen:
+            seen.add(url)
+            fallback_name = url.split("?", 1)[0].rsplit("/", 1)[-1]
+            items.append({"kind": kind, "label": label or fallback_name, "url": url})
+
+    for m in _BARE_MEDIA_URL_RE.finditer(text):
+        url = (m.group(0) or "").strip().rstrip(".,;:")
+        kind = _classify_media_url(url)
+        if kind and url not in seen:
+            seen.add(url)
+            fallback_name = url.split("?", 1)[0].rsplit("/", 1)[-1]
+            items.append({"kind": kind, "label": fallback_name, "url": url})
+
+    return items
+
+
 def _row_to_artifact(r: Any) -> dict[str, Any]:
+    content = str(r["content"] or "")
     return {
         "id": str(r["id"]),
         "task_id": str(r["task_id"]),
         "agent_id": str(r["agent_id"]) if r["agent_id"] else None,
         "title": str(r["title"]),
         "mime_type": str(r["mime_type"] or "text/markdown"),
-        "content": str(r["content"] or ""),
+        "content": content,
+        "media_items": _extract_media_items(content),
         "created_at": str(r["created_at"]),
     }
 
@@ -188,7 +239,7 @@ async def _add_task_event(db: Any, task_id: str, state: str, message: str, paylo
     )
 
 
-def _save_artifact_to_workspace(title: str, content: str) -> None:
+def _save_artifact_to_workspace(title: str, content: str) -> str:
     try:
         office_dir = Path(settings.workspace_work_dir) / "office"
         office_dir.mkdir(parents=True, exist_ok=True)
@@ -196,9 +247,12 @@ def _save_artifact_to_workspace(title: str, content: str) -> None:
         if not clean.endswith(".md"):
             clean += ".md"
         stamp = settings.now().strftime("%Y%m%d_%H%M%S")
-        (office_dir / f"{stamp}_{clean[:70]}").write_text(content, encoding="utf-8")
+        dest = office_dir / f"{stamp}_{clean[:70]}"
+        dest.write_text(content, encoding="utf-8")
+        return str(dest)
     except OSError as exc:
         logger.debug("Skipping workspace mirror for office artifact %s: %s", title, exc)
+        return ""
 
 
 async def _create_artifact(
@@ -226,7 +280,7 @@ async def _create_artifact(
         """,
         (aid, task_id, clean_title, content, now_iso),
     )
-    _save_artifact_to_workspace(clean_title, content)
+    file_path = _save_artifact_to_workspace(clean_title, content)
     return {
         "id": aid,
         "task_id": task_id,
@@ -234,8 +288,207 @@ async def _create_artifact(
         "title": clean_title,
         "mime_type": mime_type,
         "content": content,
+        "file_path": file_path,
+        "download_url": f"/api/office/artifacts/{aid}/download?format=md",
         "created_at": now_iso,
     }
+
+
+_MAX_HANDOFF_DEPTH = 5
+
+
+async def dispatch_downstream_edges(
+    source_task_id: str,
+    source_agent_id: str | None,
+    source_title: str,
+    upstream_output: str,
+    artifact: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Automatically forward a completed task's output and .md artifact link/path
+    to all enabled downstream agents connected via `office_edges` (`source_id -> target_id`).
+    Works identically for internal agents and external `DB브릿지` (`queue-db`) agents.
+    """
+    if not source_agent_id or guardrails.kill_switch_on:
+        return []
+
+    async with get_db() as db:
+        # Determine current handoff chain depth to prevent infinite cycles (A -> B -> A)
+        depth = 0
+        ev_cur = await db.execute(
+            "SELECT payload FROM office_task_events WHERE task_id = ? AND payload LIKE '%handoff_depth%' ORDER BY id ASC LIMIT 1",
+            (source_task_id,),
+        )
+        ev_row = await ev_cur.fetchone()
+        await ev_cur.close()
+        if ev_row and ev_row["payload"]:
+            try:
+                depth = int(json.loads(str(ev_row["payload"])).get("handoff_depth", 0))
+            except Exception:
+                depth = 0
+        if depth >= _MAX_HANDOFF_DEPTH:
+            logger.info("Skipping downstream handoff for %s: max depth %s reached", source_task_id, _MAX_HANDOFF_DEPTH)
+            return []
+
+        src_cur = await db.execute("SELECT name, role FROM office_agents WHERE id = ?", (source_agent_id,))
+        src_row = await src_cur.fetchone()
+        await src_cur.close()
+        src_name = str(src_row["name"]) if src_row else source_agent_id
+        src_role = str(src_row["role"]) if src_row else ""
+
+        edge_cur = await db.execute(
+            """
+            SELECT e.id AS edge_id, e.label AS edge_label, a.*
+            FROM office_edges e
+            JOIN office_agents a ON a.id = e.target_id
+            WHERE e.source_id = ? AND a.enabled = 1 AND a.id <> ?
+            """,
+            (source_agent_id, source_agent_id),
+        )
+        edge_rows = await edge_cur.fetchall()
+        await edge_cur.close()
+
+    if not edge_rows:
+        return []
+
+    art_id = str((artifact or {}).get("id") or "")
+    art_path = str((artifact or {}).get("file_path") or "")
+    rel_dl = str((artifact or {}).get("download_url") or (f"/api/office/artifacts/{art_id}/download?format=md" if art_id else ""))
+    domain = (settings.app_domain or "").strip()
+    if rel_dl and domain and domain not in ("localhost", "127.0.0.1"):
+        scheme = "https" if settings.cookie_secure else "http"
+        dl_path = f"{scheme}://{domain}{rel_dl}"
+    else:
+        dl_path = rel_dl
+    snippet = (upstream_output or "").strip()
+    if len(snippet) > 4000:
+        snippet = snippet[:4000] + "\n\n...(이하 전체 내용은 위 산출물 파일/링크에서 확인)"
+
+    spawned: list[dict[str, Any]] = []
+    now_iso = settings.now_iso()
+    next_depth = depth + 1
+
+    for er in edge_rows:
+        target = _row_to_agent(er)
+        edge_label = str(er["edge_label"] or "handoff")
+        child_tid = f"tsk_{uuid.uuid4().hex[:8]}"
+        child_title = f"[{edge_label}] {source_title}"[:120]
+
+        lines = [
+            "[연계 작업 자동 전달]",
+            f"- 선행 에이전트: {src_name}" + (f" ({src_role})" if src_role else ""),
+            f"- 선행 작업: {source_title} ({source_task_id})",
+            f"- 연결 라벨: {edge_label}",
+        ]
+        if art_path:
+            lines.append(f"- 산출물 파일(.md): {art_path}")
+        if dl_path:
+            lines.append(f"- 산출물 다운로드 링크: {dl_path}")
+        lines.extend(
+            [
+                "",
+                "## 선행 작업 결과물",
+                snippet or "(본문 없음 — 위 산출물 파일을 확인하세요)",
+                "",
+                f"위 선행 결과물과 `.md` 파일을 바탕으로 '{target['role']}' 역할에 맞는 후속 작업을 수행해 주세요.",
+            ]
+        )
+        child_prompt = "\n".join(lines)
+
+        is_ext, ext_slug = is_external_queue_agent(target)
+        input_files = [art_path] if art_path else []
+        wo_id = ""
+
+        if is_ext:
+            use_email = is_email_bridge_agent(target)
+            ep = str(target.get("endpoint") or "").strip()
+            email_to = ep[len("mailto:"):].strip() if ep.startswith("mailto:") else ""
+            wo = await enqueue_external_work_order(
+                title=child_title,
+                prompt=child_prompt,
+                role_tag=ext_slug,
+                source_type="office_task",
+                source_id=child_tid,
+                agent_name=target["name"],
+                cost_tier="standard" if ext_slug in ("muse", "manus") else "oauth_free",
+                input_files=input_files,
+                require_approval=False,
+                save_email_draft=use_email,
+                email_to=email_to,
+            )
+            wo_id = wo["id"]
+
+        async with get_db() as db:
+            init_state = "working" if is_ext else "submitted"
+            init_prog = 25 if is_ext else 10
+            draft_note = (
+                f"선행 에이전트({src_name}) 결과물과 .md 링크를 받아 DB브릿지(`{wo_id}` · `@{ext_slug}`)에 자동 등록됨."
+                if is_ext
+                else ""
+            )
+            await db.execute(
+                """
+                INSERT INTO office_tasks
+                    (id, title, prompt, agent_id, state, progress, require_approval, draft_output, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                """,
+                (child_tid, child_title, child_prompt, target["id"], init_state, init_prog, draft_note, now_iso, now_iso),
+            )
+            if is_ext:
+                await db.execute("UPDATE office_agents SET status = 'working' WHERE id = ?", (target["id"],))
+            ev_msg = (
+                f"선행({src_name}) 완료 → DB브릿지({target['name']} · {wo_id})에 결과물/.md 자동 전달됨"
+                if is_ext
+                else f"선행({src_name}) 완료 → {target['name']} 연계 작업 자동 시작됨"
+            )
+            await _add_task_event(
+                db,
+                child_tid,
+                init_state,
+                ev_msg,
+                {
+                    "handoff_depth": next_depth,
+                    "from_task_id": source_task_id,
+                    "from_agent_id": source_agent_id,
+                    "artifact_id": art_id,
+                    "artifact_file_path": art_path,
+                    "work_order_id": wo_id,
+                },
+            )
+            await _add_task_event(
+                db,
+                source_task_id,
+                "handoff",
+                f"연결된 '{target['name']}'에게 산출물(.md) 및 결과 전달 → {child_tid}" + (f" (queue:{wo_id})" if wo_id else ""),
+                {"target_agent_id": target["id"], "child_task_id": child_tid, "work_order_id": wo_id},
+            )
+            await db.commit()
+
+        await broker.publish(
+            "office.task_state",
+            {
+                "task_id": child_tid,
+                "agent_id": target["id"],
+                "state": init_state,
+                "progress": init_prog,
+                "message": ev_msg,
+                "work_order_id": wo_id or None,
+            },
+        )
+        if not is_ext:
+            bg = asyncio.create_task(_run_office_task(child_tid))
+            guardrails.register_task(bg)
+
+        spawned.append(
+            {
+                "child_task_id": child_tid,
+                "target_agent_id": target["id"],
+                "target_name": target["name"],
+                "work_order_id": wo_id or None,
+                "is_db_bridge": is_ext,
+            }
+        )
+
+    return spawned
 
 
 async def _create_approval_checkpoint(
@@ -313,9 +566,12 @@ async def _run_office_task(task_id: str, revision_comment: str = "") -> None:
             est_in = estimate_tokens(task["prompt"] + revision_comment)
             await guardrails.check_quota(agent_key, est_in)
 
-            # External bridge/connector agent: automatically push to dedicated queue-db and await response
+            # External DB브릿지 / 이메일브릿지 agent: automatically push to dedicated queue-db (and email Drafts)
             is_ext, ext_slug = is_external_queue_agent(agent)
             if is_ext:
+                use_email = is_email_bridge_agent(agent)
+                ep = str(agent.get("endpoint") or "").strip()
+                email_to = ep[len("mailto:"):].strip() if ep.startswith("mailto:") else ""
                 full_prompt = task["prompt"]
                 if revision_comment.strip():
                     full_prompt += f"\n\n[수정 요청 피드백]\n{revision_comment.strip()}"
@@ -329,6 +585,8 @@ async def _run_office_task(task_id: str, revision_comment: str = "") -> None:
                     cost_tier="oauth_free",
                     require_approval=must_approve,
                     revision_key=f"rev_{uuid.uuid4().hex[:6]}" if revision_comment.strip() else "",
+                    save_email_draft=use_email,
+                    email_to=email_to,
                 )
                 now_iso = settings.now_iso()
                 wait_msg = f"전용 작업큐(queue-db)에 자동 등록됨 · 외부 에이전트({agent['name']}) 처리 대기 중 ({wo['id']})"
@@ -485,6 +743,15 @@ async def _run_office_task(task_id: str, revision_comment: str = "") -> None:
                     "title": artifact_created["title"],
                     "mime_type": artifact_created["mime_type"],
                 },
+            )
+        if next_state == "completed":
+            await mark_linked_work_order_completed("office_task", task_id, result.output, actor=agent_key)
+            await dispatch_downstream_edges(
+                task_id,
+                task.get("agent_id"),
+                task["title"],
+                result.output,
+                artifact=artifact_created,
             )
     except (BudgetExceededError, KillSwitchActiveError) as g_exc:
         async with get_db() as db:
@@ -954,6 +1221,13 @@ async def _resolve_approval_core(
 
     if action == "approve":
         await sync_approval_resolution_to_queue(task_id, approved=True, reviewer_note=note)
+        await dispatch_downstream_edges(
+            task_id,
+            task.get("agent_id"),
+            task["title"],
+            task.get("draft_output") or "",
+            artifact=artifact_created,
+        )
     elif action == "reject":
         await sync_approval_resolution_to_queue(task_id, approved=False, reviewer_note=note)
 
@@ -976,11 +1250,6 @@ async def request_edits_office_item(approval_id: str, payload: ApprovalNoteReque
 async def reject_office_item(approval_id: str, payload: ApprovalNoteRequest | None = None) -> dict[str, Any]:
     note = ((payload.reviewer_note or payload.comment) if payload else "").strip()
     return await _resolve_approval_core(approval_id, "reject", note)
-
-
-@router.post("/approvals/{task_id}/decision")
-async def decide_office_approval(task_id: str, payload: ApprovalDecisionRequest) -> dict[str, Any]:
-    return await _resolve_approval_core(task_id, payload.action, payload.comment.strip())
 
 
 # ---- Guardrails & Kill Switch (Phase 3) ----
@@ -1077,6 +1346,54 @@ async def list_office_artifacts(limit: int = Query(default=100, ge=1, le=200)) -
         rows = await cur.fetchall()
         await cur.close()
     return [_row_to_artifact(r) for r in rows]
+
+
+@router.post("/artifacts/{artifact_id}/attach-media", status_code=status.HTTP_201_CREATED)
+async def attach_media_to_artifact(artifact_id: str, file: UploadFile = File(...)) -> dict[str, Any]:
+    """Attach an image/audio/video file (.png/.jpg/.mp3/.wav/.mp4) to an existing artifact for inline preview/playback."""
+    raw_name = Path(file.filename or "media.bin").name
+    ext = Path(raw_name).suffix.lower()
+    kind = _classify_media_url(raw_name)
+    if not kind:
+        raise HTTPException(
+            status_code=400,
+            detail=f"지원하지 않는 미디어 형식입니다({ext}). 이미지(.png/.jpg/.webp/.gif), 오디오(.mp3/.wav/.ogg/.m4a), 비디오(.mp4/.webm)를 업로드해 주세요.",
+        )
+
+    work_dir = Path(settings.workspace_work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    safe_stem = re.sub(r"[^a-zA-Z0-9가-힣._-]+", "_", Path(raw_name).stem).strip("._")[:60] or "media"
+    final_name = f"{settings.now().strftime('%Y%m%d_%H%M%S')}_{safe_stem}{ext}"
+    dest = work_dir / final_name
+
+    data = await file.read()
+    if len(data) > 25 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="미디어 파일은 최대 25MB까지 첨부할 수 있습니다.")
+    dest.write_bytes(data)
+
+    media_url = f"/api/files/upload/{quote(final_name, safe='')}"
+    md_line = (
+        f"\n\n![{raw_name}]({media_url})"
+        if kind == "image"
+        else f"\n\n[🎵 {raw_name}]({media_url})"
+        if kind == "audio"
+        else f"\n\n[🎬 {raw_name}]({media_url})"
+    )
+
+    async with get_db() as db:
+        cur = await db.execute("SELECT * FROM office_artifacts WHERE id = ?", (artifact_id,))
+        row = await cur.fetchone()
+        await cur.close()
+        if not row:
+            raise HTTPException(status_code=404, detail="산출물을 찾을 수 없습니다.")
+        updated_content = str(row["content"] or "").rstrip() + md_line
+        await db.execute("UPDATE office_artifacts SET content = ? WHERE id = ?", (updated_content, artifact_id))
+        await db.commit()
+        cur2 = await db.execute("SELECT * FROM office_artifacts WHERE id = ?", (artifact_id,))
+        row2 = await cur2.fetchone()
+        await cur2.close()
+
+    return _row_to_artifact(row2)
 
 
 @router.get("/artifacts/{artifact_id}/download")
@@ -1228,248 +1545,284 @@ async def delete_office_artifact(artifact_id: str) -> dict[str, Any]:
     return {"ok": True, "id": artifact_id}
 
 
-# ---- Phase 2: Google ADK + A2A Collector -> Writer Pipeline ----
-
-async def _probe_a2a_agent(url: str) -> dict[str, Any]:
-    client = AsyncA2AClient(url, timeout=8.0)
-    try:
-        card = await client.discover()
-        return {"url": url, "online": True, "name": card.get("name", ""), "card": card, "error": None}
-    except A2AClientError as exc:
-        return {"url": url, "online": False, "name": "", "card": None, "error": str(exc)}
+# ---------------------------------------------------------------------------
+# Director Auto-Dispatch (총괄 자동 업무배분: 복합 지시 -> 하위 에이전트 DAG 분배)
+# ---------------------------------------------------------------------------
 
 
-@router.get("/a2a/status")
-async def get_a2a_status() -> dict[str, Any]:
-    peers = parse_peer_nodes()
-    collector_info, writer_info = await asyncio.gather(
-        _probe_a2a_agent(settings.collector_agent_url),
-        _probe_a2a_agent(settings.writer_agent_url),
-    )
-    return {
-        "auth_mode": "oauth_peer" if peers else ("a2a_local" if not settings.use_mock_agents else "mock"),
-        "direct_peers": list(peers.keys()),
-        "use_mock_agents": settings.use_mock_agents,
-        "collector": collector_info,
-        "writer": writer_info,
-    }
+class DirectorDispatchRequest(BaseModel):
+    prompt: str = Field(min_length=2, max_length=12000)
+    title: str = Field(default="", max_length=160)
+    require_approval: bool = False
+    auto_synthesize: bool = True
 
 
-async def _call_oauth_peer(peer_id: str, base_url: str, prompt: str) -> str:
-    res = await _peer_request(
-        base_url,
-        "POST",
-        "/ask",
-        {"prompt": prompt, "wait_sec": 240, "depth": 0},
-        timeout=260.0,
-    )
-    if res.get("status") == "done":
-        return str(res.get("output_markdown") or res.get("output") or "").strip() or "(응답 없음)"
-    if res.get("status") == "running" and res.get("task_id"):
-        task_id = str(res["task_id"])
-        for _ in range(30):
-            polled = await _peer_request(base_url, "GET", f"/tasks/{task_id}?wait_sec=20", timeout=35.0)
-            if polled.get("status") == "done":
-                return str(polled.get("output_markdown") or polled.get("output") or "").strip() or "(응답 없음)"
-            if polled.get("status") in ("failed", "cancelled"):
-                raise A2AClientError(f"OAuth Peer {peer_id} 실패: {polled.get('error_text') or polled.get('error')}")
-    raise A2AClientError(f"OAuth Peer {peer_id} 실패: {res.get('error_text') or res.get('error') or res.get('status')}")
+_INTENT_SPECS: list[dict[str, Any]] = [
+    {
+        "key": "research",
+        "label": "리서치·조사",
+        "keywords": ["조사", "리서치", "비교", "찾아", "분석", "추천", "시장", "경쟁", "검색", "리스트"],
+        "role_hints": ["리서치", "데이터", "manus", "마누스", "research", "agy-2"],
+        "instruction": "요청과 관련된 후보·근거·비교표를 조사해 마크다운으로 정리하세요.",
+    },
+    {
+        "key": "reservation",
+        "label": "예약·전화·일정",
+        "keywords": ["예약", "전화", "식당", "병원", "ktx", "예매", "문자", "일정 잡", "문의"],
+        "role_hints": ["피클", "pickle", "에이닷올", "adot", "인스팅트", "instinct", "버드", "bird", "이메일브릿지"],
+        "instruction": "예약·전화·일정 확인을 진행하고 날짜·시간·인원·가능 여부·취소 규정을 정리하세요.",
+    },
+    {
+        "key": "image",
+        "label": "이미지·디자인 생성",
+        "keywords": ["이미지", "그림", "포스터", "초대장", "배너", "썸네일", "로고", "사진", "일러스트", "디자인"],
+        "role_hints": ["ux", "ui", "디자인", "마누스", "manus", "뮤즈", "muse", "이메일브릿지", "카피"],
+        "instruction": "요청에 맞는 이미지/디자인을 생성하거나 시안을 제작하고, 결과 이미지 URL(.png/.jpg/.webp) 또는 파일 경로를 마크다운 `![설명](URL)` 형식으로 포함하세요.",
+    },
+    {
+        "key": "music",
+        "label": "노래·음악·BGM 생성",
+        "keywords": ["노래", "음악", "bgm", "작곡", "오디오", "사운드", "멜로디", "보컬", "징글", "mp3"],
+        "role_hints": ["마누스", "manus", "뮤즈", "muse", "이메일브릿지", "카피", "전략"],
+        "instruction": "요청에 맞는 노래/BGM을 생성(또는 가사·구성 및 음원 제작)하고, 결과 오디오 URL(.mp3/.wav) 또는 파일 경로를 마크다운 `[🎵 제목](URL)` 형식으로 포함하세요.",
+    },
+    {
+        "key": "coding",
+        "label": "개발·자동화·QA",
+        "keywords": ["코드", "개발", "api", "버그", "테스트", "qa", "배포", "자동화", "스크립트"],
+        "role_hints": ["프론트엔드", "백엔드", "개발", "qa", "운영", "muse", "뮤즈"],
+        "instruction": "요청된 구현·자동화·검증 작업을 수행하고 결과 및 확인 사항을 정리하세요.",
+    },
+    {
+        "key": "writing",
+        "label": "문서·보고서·카피",
+        "keywords": ["카피", "문구", "블로그", "제안서", "보고서", "정리", "요약", "일정표", "기획"],
+        "role_hints": ["전략", "카피", "총괄", "writer", "agy-3", "agy-1"],
+        "instruction": "요청 내용을 바탕으로 완성도 높은 문서/카피/일정표를 작성하세요.",
+    },
+]
 
 
-async def _run_a2a_pipeline(task_id: str, title: str, prompt: str, mode: str, require_approval: bool) -> None:
-    try:
-        if mode == "peer":
-            peers = parse_peer_nodes()
-            peer_ids = list(peers.keys())
-            if not peer_ids:
-                raise A2AClientError("OAuth Direct Peer(PEER_NODES/PEER_TOKEN)가 설정되지 않았습니다.")
-            collector_id = "agy-2" if "agy-2" in peers else (_pick_best_peer(peers) or peer_ids[0])
-            writer_id = "agy-3" if "agy-3" in peers else (peer_ids[-1] if len(peer_ids) > 1 else collector_id)
+def _pick_best_agent(agents: list[dict[str, Any]], hints: list[str], used_ids: set[str] | None = None) -> dict[str, Any] | None:
+    if not agents:
+        return None
+    scored: list[tuple[int, dict[str, Any]]] = []
+    for ag in agents:
+        hay = f"{ag['name']} {ag['role']} {ag['preset_key']} {ag['conn_type']} {ag['endpoint']}".lower()
+        score = 0
+        for idx, h in enumerate(hints):
+            if h.lower() in hay:
+                score += (len(hints) - idx) * 10
+        if used_ids and ag["id"] in used_ids:
+            score -= 5
+        scored.append((score, ag))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return scored[0][1] if scored else agents[0]
 
-            async with get_db() as db:
-                await db.execute(
-                    "UPDATE office_tasks SET state = 'working', progress = 30, updated_at = ? WHERE id = ?",
-                    (settings.now_iso(), task_id),
-                )
-                await _add_task_event(db, task_id, "working", f"[OAuth Peer] {collector_id} 수집·조사 실행 중")
-                await db.commit()
-            await broker.publish("office.task_state", {"task_id": task_id, "agent": collector_id, "state": "working", "progress": 30})
 
-            collector_prompt = (
-                "당신은 자료 수집 전문 에이전트입니다. 아래 주제를 분석해 핵심 배경, 주요 팩트 3~5개, "
-                f"주의사항, 추천 목차를 한국어 구조화 텍스트로 간결하게 정리하세요.\n\n주제: {prompt}"
-            )
-            collected = await _call_oauth_peer(collector_id, peers[collector_id], collector_prompt)
+def _plan_director_steps_local(
+    prompt: str,
+    title_prefix: str,
+    enabled_agents: list[dict[str, Any]],
+    auto_synthesize: bool,
+) -> list[dict[str, Any]]:
+    text_lower = prompt.lower()
+    matched_specs = [
+        spec for spec in _INTENT_SPECS if any(kw in text_lower for kw in spec["keywords"])
+    ]
+    if not matched_specs:
+        # Fallback: single research/general step
+        matched_specs = [_INTENT_SPECS[0]]
 
-            async with get_db() as db:
-                await db.execute(
-                    "UPDATE office_tasks SET state = 'working', progress = 65, updated_at = ? WHERE id = ?",
-                    (settings.now_iso(), task_id),
-                )
-                await _add_task_event(db, task_id, "working", f"[OAuth Peer] {writer_id} Markdown 리포트 작성 중")
-                await db.commit()
-            await broker.publish("office.task_state", {"task_id": task_id, "agent": writer_id, "state": "working", "progress": 65})
+    steps: list[dict[str, Any]] = []
+    used_ids: set[str] = set()
+    key_to_idx: dict[str, int] = {}
 
-            writer_prompt = (
-                "당신은 한국어 리포트 작성 전문 에이전트입니다. 전달받은 수집 노트를 바탕으로 "
-                "# 제목, ## 핵심 요약, ## 세부 분석, ## 실행 체크리스트 형식의 명확한 Markdown 문서를 작성하세요.\n\n"
-                f"원본 주제: {prompt}\n\n[수집 노트 ({collector_id})]\n{collected}"
-            )
-            report_md = await _call_oauth_peer(writer_id, peers[writer_id], writer_prompt)
-        elif mode == "mock":
-            async with get_db() as db:
-                await db.execute(
-                    "UPDATE office_tasks SET state = 'working', progress = 35, updated_at = ? WHERE id = ?",
-                    (settings.now_iso(), task_id),
-                )
-                await _add_task_event(db, task_id, "working", "[MOCK] Collector 수집 실행 중")
-                await db.commit()
-            await broker.publish("office.task_state", {"task_id": task_id, "agent": "collector", "state": "working", "progress": 35})
-            await asyncio.sleep(0.6)
-            collected = f"[MOCK 수집] {prompt}\n- 핵심 포인트 1: 배경 및 요구사항 정리\n- 핵심 포인트 2: A2A 파이프라인 구조화\n- 핵심 포인트 3: 실행 체크리스트 도출"
-
-            async with get_db() as db:
-                await db.execute(
-                    "UPDATE office_tasks SET state = 'working', progress = 70, updated_at = ? WHERE id = ?",
-                    (settings.now_iso(), task_id),
-                )
-                await _add_task_event(db, task_id, "working", "[MOCK] Writer Markdown 리포트 작성 중")
-                await db.commit()
-            await broker.publish("office.task_state", {"task_id": task_id, "agent": "writer", "state": "working", "progress": 70})
-            await asyncio.sleep(0.6)
-            report_md = f"# {title}\n\n## 핵심 요약\n{collected}\n\n## 실행 체크리스트\n- [x] MOCK 모드 A2A 파이프라인 검증 완료"
-        else:
-            collector = AsyncA2AClient(settings.collector_agent_url, timeout=45.0)
-            writer = AsyncA2AClient(settings.writer_agent_url, timeout=45.0)
-
-            await collector.discover()
-            async with get_db() as db:
-                await db.execute(
-                    "UPDATE office_tasks SET state = 'working', progress = 30, updated_at = ? WHERE id = ?",
-                    (settings.now_iso(), task_id),
-                )
-                await _add_task_event(db, task_id, "working", f"Collector A2A ({settings.collector_agent_url}) 수집 실행 중")
-                await db.commit()
-            await broker.publish("office.task_state", {"task_id": task_id, "agent": "collector", "state": "working", "progress": 30})
-
-            collected = await collector.send_task(prompt, task_id=f"{task_id}-collect")
-
-            await writer.discover()
-            async with get_db() as db:
-                await db.execute(
-                    "UPDATE office_tasks SET state = 'working', progress = 65, updated_at = ? WHERE id = ?",
-                    (settings.now_iso(), task_id),
-                )
-                await _add_task_event(db, task_id, "working", f"Writer A2A ({settings.writer_agent_url}) Markdown 리포트 작성 중")
-                await db.commit()
-            await broker.publish("office.task_state", {"task_id": task_id, "agent": "writer", "state": "working", "progress": 65})
-
-            report_md = await writer.send_task(
-                f"원본 주제: {prompt}\n\n[Collector 수집 노트]\n{collected}",
-                task_id=f"{task_id}-write",
-            )
-
-        now_iso = settings.now_iso()
-        artifact_created: dict[str, Any] | None = None
-        approval_created: dict[str, Any] | None = None
-        await guardrails.record_usage(task_id, "writer", estimate_tokens(prompt + report_md), 0.0)
-        async with get_db() as db:
-            if require_approval:
-                await db.execute(
-                    "UPDATE office_tasks SET state = 'input-required', progress = 85, draft_output = ?, updated_at = ? WHERE id = ?",
-                    (report_md, now_iso, task_id),
-                )
-                approval_created = await _create_approval_checkpoint(
-                    db, task_id, "writer", prompt, title, report_md, mode=mode
-                )
-                await _add_task_event(db, task_id, "input-required", f"파이프라인({mode}) 초안 완료 · 결재 대기 ({approval_created['id']})")
-                await db.commit()
-                final_state = "input-required"
-                final_progress = 85
-            else:
-                await db.execute(
-                    "UPDATE office_tasks SET state = 'completed', progress = 100, draft_output = ?, updated_at = ? WHERE id = ?",
-                    (report_md, now_iso, task_id),
-                )
-                artifact_created = await _create_artifact(db, task_id, None, title, report_md)
-                await _add_task_event(db, task_id, "completed", f"파이프라인({mode}) 완료 · 산출물({artifact_created['title']}) 저장")
-                await db.commit()
-                final_state = "completed"
-                final_progress = 100
-
-        await broker.publish(
-            "office.task_state",
-            {"task_id": task_id, "agent": "writer", "state": final_state, "progress": final_progress},
+    for spec in matched_specs[:5]:
+        ag = _pick_best_agent(enabled_agents, spec["role_hints"], used_ids)
+        if not ag:
+            continue
+        used_ids.add(ag["id"])
+        deps: list[int] = []
+        # Wire natural dependencies: reservation/writing depend on research if research exists
+        if spec["key"] in ("reservation", "writing") and "research" in key_to_idx:
+            deps.append(key_to_idx["research"])
+        step_idx = len(steps)
+        key_to_idx[spec["key"]] = step_idx
+        steps.append(
+            {
+                "index": step_idx,
+                "intent": spec["key"],
+                "title": f"[{spec['label']}] {title_prefix}"[:120],
+                "agent_id": ag["id"],
+                "agent_name": ag["name"],
+                "agent_role": ag["role"],
+                "conn_type": ag["conn_type"],
+                "prompt": (
+                    f"[총괄 자동 배분 · {spec['label']}]\n"
+                    f"원본 지시: {prompt}\n\n"
+                    f"담당 지침: {spec['instruction']}"
+                ),
+                "depends_on": deps,
+            }
         )
-        if approval_created:
-            await broker.publish("office.input_required", approval_created)
-            await broker.publish("office.paused", {"task_id": task_id, "approval_id": approval_created["id"]})
-        if artifact_created:
-            await broker.publish(
-                "office.artifact_created",
-                {"artifact_id": artifact_created["id"], "task_id": task_id, "title": artifact_created["title"], "mime_type": "text/markdown"},
+
+    if auto_synthesize and len(steps) >= 2:
+        director = _pick_best_agent(enabled_agents, ["총괄", "director", "전략", "agy-1"])
+        if director:
+            all_prev = [s["index"] for s in steps]
+            steps.append(
+                {
+                    "index": len(steps),
+                    "intent": "synthesize",
+                    "title": f"[총괄 취합] {title_prefix}"[:120],
+                    "agent_id": director["id"],
+                    "agent_name": director["name"],
+                    "agent_role": director["role"],
+                    "conn_type": director["conn_type"],
+                    "prompt": (
+                        f"[총괄 최종 취합 보고서]\n"
+                        f"원본 지시: {prompt}\n\n"
+                        f"앞선 하위 에이전트({len(all_prev)}개 단계)의 산출물·링크·미디어(.png/.mp3 등)를 모두 취합해 "
+                        f"최종 결과 보고서를 마크다운으로 정리하세요."
+                    ),
+                    "depends_on": all_prev,
+                }
             )
-    except asyncio.CancelledError:
-        async with get_db() as db:
-            await db.execute(
-                "UPDATE office_tasks SET state = 'paused', updated_at = ? WHERE id = ?",
-                (settings.now_iso(), task_id),
-            )
-            await _add_task_event(db, task_id, "paused", "Kill Switch로 파이프라인이 즉시 중단되었습니다.")
-            await db.commit()
-        raise
-    except A2AClientError as exc:
-        logger.warning("A2A pipeline %s failed: %s", task_id, exc)
-        async with get_db() as db:
-            await db.execute(
-                "UPDATE office_tasks SET state = 'failed', progress = 100, draft_output = ?, updated_at = ? WHERE id = ?",
-                (str(exc), settings.now_iso(), task_id),
-            )
-            await _add_task_event(db, task_id, "failed", f"A2A 오류: {exc}")
-            await db.commit()
-        await broker.publish("office.task_state", {"task_id": task_id, "agent": "gateway", "state": "failed", "error": str(exc)})
-    except Exception as exc:
-        logger.exception("A2A pipeline %s crashed: %s", task_id, exc)
+
+    return steps
 
 
-@router.post("/tasks/run", status_code=status.HTTP_201_CREATED)
-async def run_office_a2a_pipeline(payload: A2APipelineRunRequest) -> dict[str, Any]:
+@router.post("/director/dispatch", status_code=status.HTTP_201_CREATED)
+async def director_auto_dispatch(payload: DirectorDispatchRequest) -> dict[str, Any]:
+    """Director analyzes a complex prompt, splits it into agent-matched subtasks (DAG),
+    dispatches immediate tasks, and queues dependent steps in queue-db."""
     if guardrails.kill_switch_on:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="긴급 정지(Kill Switch)가 활성화되어 새 파이프라인을 실행할 수 없습니다.",
+            detail="긴급 정지(Kill Switch)가 활성화되어 자동 배분을 실행할 수 없습니다.",
         )
-    try:
-        await guardrails.check_quota("_pipeline", estimate_tokens(payload.prompt))
-    except BudgetExceededError as exc:
-        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
-
-    has_peers = bool(parse_peer_nodes())
-    if payload.force_mode in ("peer", "mock", "a2a"):
-        mode = payload.force_mode
-    elif has_peers:
-        mode = "peer"
-    elif not settings.use_mock_agents:
-        mode = "a2a"
-    else:
-        mode = "mock"
-    tid = f"run_{uuid.uuid4().hex[:8]}"
-    title = payload.title.strip() or payload.prompt.strip().splitlines()[0][:60]
-    now_iso = settings.now_iso()
 
     async with get_db() as db:
-        await db.execute(
-            """
-            INSERT INTO office_tasks
-                (id, title, prompt, agent_id, state, progress, require_approval, created_at, updated_at)
-            VALUES (?, ?, ?, NULL, 'submitted', 10, ?, ?, ?)
-            """,
-            (tid, title, payload.prompt.strip(), 1 if payload.require_approval else 0, now_iso, now_iso),
-        )
-        await _add_task_event(db, tid, "submitted", f"A2A 파이프라인 접수 (mode={mode})")
-        await db.commit()
+        cur = await db.execute("SELECT * FROM office_agents WHERE enabled = 1 ORDER BY created_at ASC")
+        ag_rows = await cur.fetchall()
+        await cur.close()
 
-    await broker.publish("office.task_state", {"task_id": tid, "agent": "gateway", "state": "submitted", "progress": 10})
-    bg_pipe = asyncio.create_task(_run_a2a_pipeline(tid, title, payload.prompt.strip(), mode, payload.require_approval))
-    guardrails.register_task(bg_pipe)
-    return {"task_id": tid, "id": tid, "state": "submitted", "mode": mode}
+    enabled_agents = [_row_to_agent(r) for r in ag_rows]
+    if not enabled_agents:
+        raise HTTPException(status_code=400, detail="활성화된 오피스 에이전트가 없습니다. 먼저 에이전트를 추가해 주세요.")
+
+    prompt = payload.prompt.strip()
+    title_prefix = (payload.title.strip() or prompt.splitlines()[0][:48]).strip()
+    plan_id = f"plan_{uuid.uuid4().hex[:8]}"
+    steps = _plan_director_steps_local(prompt, title_prefix, enabled_agents, payload.auto_synthesize)
+    if not steps:
+        raise HTTPException(status_code=400, detail="배분할 작업을 생성하지 못했습니다.")
+
+    from app.routers.work_orders import WorkOrderCreateRequest, create_work_order
+
+    created_orders: list[dict[str, Any]] = []
+    created_tasks: list[dict[str, Any]] = []
+    idx_to_order_id: dict[int, str] = {}
+    agent_by_id = {a["id"]: a for a in enabled_agents}
+
+    for step in steps:
+        ag = agent_by_id.get(step["agent_id"])
+        if not ag:
+            continue
+        dep_order_ids = [idx_to_order_id[d] for d in step["depends_on"] if d in idx_to_order_id]
+
+        if not dep_order_ids:
+            # Root step: create Office Task so it runs immediately (Peer / DB브릿지 / 이메일브릿지)
+            tid = f"tsk_{uuid.uuid4().hex[:8]}"
+            now_iso = settings.now_iso()
+            async with get_db() as db:
+                await db.execute(
+                    """
+                    INSERT INTO office_tasks
+                        (id, title, prompt, agent_id, state, progress, require_approval, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, 'submitted', 10, ?, ?, ?)
+                    """,
+                    (
+                        tid,
+                        step["title"],
+                        step["prompt"],
+                        ag["id"],
+                        1 if payload.require_approval else 0,
+                        now_iso,
+                        now_iso,
+                    ),
+                )
+                await _add_task_event(db, tid, "submitted", f"총괄 자동 배분 ({plan_id}) → {ag['name']}")
+                await db.commit()
+
+            # Link single work_order to office_task via channel_deliveries (prevents duplicate enqueue & unlocks DAG on completion)
+            is_ext, ext_slug = is_external_queue_agent(ag)
+            is_email = is_email_bridge_agent(ag)
+            role_tag = ext_slug if is_ext else (step["intent"] or "general")
+            email_to = str(ag.get("endpoint") or "")[len("mailto:") :].strip() if str(ag.get("endpoint") or "").startswith("mailto:") else ""
+            wo = await enqueue_external_work_order(
+                title=step["title"],
+                prompt=step["prompt"],
+                role_tag=role_tag,
+                source_type="office_task",
+                source_id=tid,
+                agent_name=ag["name"],
+                cost_tier="standard" if is_ext else "oauth_free",
+                require_approval=payload.require_approval,
+                save_email_draft=is_email,
+                email_to=email_to,
+            )
+            idx_to_order_id[step["index"]] = wo["id"]
+            created_orders.append(wo)
+            created_tasks.append({"id": tid, "title": step["title"], "agent_id": ag["id"], "agent_name": ag["name"]})
+
+            # Only run background _run_office_task for internal agents (external agents already enqueued/emailed above)
+            if not is_ext:
+                bg = asyncio.create_task(_run_office_task(tid))
+                guardrails.register_task(bg)
+            else:
+                async with get_db() as db:
+                    await db.execute(
+                        "UPDATE office_tasks SET state = 'working', progress = 25, updated_at = ? WHERE id = ?",
+                        (settings.now_iso(), tid),
+                    )
+                    await db.execute("UPDATE office_agents SET status = 'working' WHERE id = ?", (ag["id"],))
+                    await db.commit()
+        else:
+            # Dependent step: enqueue as blocked DAG work_order (auto-unlocks when upstream completes)
+            is_ext, ext_slug = is_external_queue_agent(ag)
+            role_tag = ext_slug if is_ext else (step["intent"] or "general")
+            wo = await create_work_order(
+                WorkOrderCreateRequest(
+                    title=step["title"],
+                    prompt=step["prompt"],
+                    parent_run_id=plan_id,
+                    role_tag=role_tag,
+                    cost_tier="standard" if is_ext else "oauth_free",
+                    priority=6,
+                    depends_on=dep_order_ids,
+                    require_approval=payload.require_approval,
+                )
+            )
+            idx_to_order_id[step["index"]] = wo["id"]
+            created_orders.append(wo)
+
+        step["work_order_id"] = idx_to_order_id.get(step["index"], "")
+
+    await broker.publish(
+        "office.director_dispatched",
+        {
+            "plan_id": plan_id,
+            "step_count": len(steps),
+            "immediate_tasks": len(created_tasks),
+            "queued_orders": len(created_orders),
+        },
+    )
+    return {
+        "plan_id": plan_id,
+        "strategy": "multi_intent_dag",
+        "steps": steps,
+        "created_tasks": created_tasks,
+        "created_orders": created_orders,
+    }

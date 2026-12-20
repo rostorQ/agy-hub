@@ -45,12 +45,21 @@ class Settings(BaseSettings):
     peer_port: int = 8790
     peer_sync_interval: float = 15.0
 
-    # Phase 2: Google ADK + A2A Agent Pipeline
-    use_mock_agents: bool = True
-    collector_agent_url: str = "http://127.0.0.1:8001"
-    writer_agent_url: str = "http://127.0.0.1:8002"
-    gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
+    # Office simulator fallback (keep False in production so unreachable peers surface real errors)
+    use_mock_agents: bool = False
+
+    # Email Bridge (SMTP send work-order + IMAP INBOX receive + Drafts answer save)
+    email_bridge_enabled: bool = False
+    email_bridge_imap_host: str = ""
+    email_bridge_imap_port: int = 993
+    email_bridge_smtp_host: str = ""
+    email_bridge_smtp_port: int = 465
+    email_bridge_send_on_dispatch: bool = True
+    email_bridge_user: str = ""
+    email_bridge_password: str = ""
+    email_bridge_drafts_folder: str = ""
+    email_bridge_inbox_folder: str = "INBOX"
+    email_bridge_subject_prefix: str = "[AI-OFFICE:"
 
     @property
     def timezone(self) -> ZoneInfo:

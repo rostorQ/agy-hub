@@ -191,13 +191,92 @@ async def _upsert_worker_from_info(pid: str, info: dict[str, Any]) -> None:
         await db.commit()
 
 
+_initialized_peers: set[str] = set()
+_last_usage_sync: float = 0.0
+USAGE_SYNC_INTERVAL_SEC: float = 300.0
+
+
+async def _touch_worker_heartbeat(pid: str, health: dict[str, Any]) -> None:
+    """Update only last_seen_at / display_name / workdir from lightweight GET /health (0 CLI spawns)."""
+    now_iso = settings.now_iso()
+    display_name = str(health.get("peer_name") or pid).strip()
+    workdir = str(health.get("workdir") or "").strip()
+    async with get_db() as db:
+        await db.execute(
+            """
+            INSERT INTO agy_workers (
+                worker_id, display_name, workdir, description, model,
+                available_models_json, quota_json, last_seen_at
+            ) VALUES (?, ?, ?, '', '', '[]', '[]', ?)
+            ON CONFLICT(worker_id) DO UPDATE SET
+                display_name = CASE WHEN agy_workers.display_name = '' THEN excluded.display_name ELSE agy_workers.display_name END,
+                workdir = CASE WHEN excluded.workdir != '' THEN excluded.workdir ELSE agy_workers.workdir END,
+                last_seen_at = excluded.last_seen_at
+            """,
+            (pid, display_name, workdir, now_iso),
+        )
+        await db.commit()
+
+
+async def heartbeat_single_peer(pid: str, base_url: str) -> None:
+    """Lightweight 15s liveness check via GET /health (spawns zero agy/MCP processes)."""
+    try:
+        health = await _peer_request(base_url, "GET", "/health", timeout=6.0)
+        prev = dict(_peer_cache.get(pid) or {})
+        prev.update(
+            {
+                "peer_id": pid,
+                "display_name": health.get("peer_name") or prev.get("display_name") or pid,
+                "busy": bool(health.get("busy")),
+                "hub_busy": bool(health.get("hub_busy")),
+                "running_tasks": int(health.get("running_tasks") or 0),
+                "max_concurrent": int(health.get("max_concurrent") or 1),
+                "workdir": health.get("workdir") or prev.get("workdir") or "",
+                "_online": True,
+                "_synced_at": time.monotonic(),
+            }
+        )
+        _peer_cache[pid] = prev
+        await _touch_worker_heartbeat(pid, health)
+    except Exception as exc:
+        prev = _peer_cache.get(pid) or {}
+        prev["_online"] = False
+        _peer_cache[pid] = prev
+        logger.debug("Direct peer heartbeat failed for %s (%s): %s", pid, base_url, exc)
+
+
+async def sync_peer_usage(pid: str, base_url: str, fresh: bool = False) -> None:
+    """Refresh only quota/usage via GET /usage (never invokes agy models)."""
+    try:
+        path = "/usage?fresh=1" if fresh else "/usage"
+        res = await _peer_request(base_url, "GET", path, timeout=20.0)
+        quota = res.get("quota") or []
+        prev = dict(_peer_cache.get(pid) or {})
+        prev["quota"] = quota if quota else prev.get("quota") or []
+        prev["usage_raw"] = res.get("usage") or prev.get("usage_raw") or ""
+        prev["_online"] = True
+        prev["_synced_at"] = time.monotonic()
+        _peer_cache[pid] = prev
+        if quota:
+            now_iso = settings.now_iso()
+            async with get_db() as db:
+                await db.execute(
+                    "UPDATE agy_workers SET quota_json = ?, last_seen_at = ? WHERE worker_id = ?",
+                    (json.dumps(quota, ensure_ascii=False), now_iso, pid),
+                )
+                await db.commit()
+    except Exception as exc:
+        logger.debug("Direct peer usage sync failed for %s (%s): %s", pid, base_url, exc)
+
+
 async def sync_single_peer(pid: str, base_url: str, fresh: bool = False) -> None:
     try:
         path = "/info?fresh=1" if fresh else "/info"
-        info = await _peer_request(base_url, "GET", path, timeout=12.0)
+        info = await _peer_request(base_url, "GET", path, timeout=20.0)
         info["_online"] = True
         info["_synced_at"] = time.monotonic()
         _peer_cache[pid] = info
+        _initialized_peers.add(pid)
         await _upsert_worker_from_info(pid, info)
     except Exception as exc:
         prev = _peer_cache.get(pid) or {}
@@ -542,7 +621,8 @@ async def _run_direct_job(job_id: int) -> None:
     finally:
         _active_peer_tasks.pop(job_id, None)
         _dispatch_tasks.pop(job_id, None)
-        await sync_single_peer(chosen_peer, base_url, fresh=True)
+        # Refresh usage only (shares daemon's in-flight lock; never re-runs `agy models`)
+        await sync_peer_usage(chosen_peer, base_url, fresh=True)
 
 
 def schedule_direct_dispatch(job_id: int) -> None:
@@ -591,16 +671,34 @@ async def _dispatch_pending_queued_jobs() -> None:
 
 
 async def _peer_sync_loop() -> None:
-    global _last_fresh_sync
+    global _last_usage_sync
     interval = max(5.0, float(settings.peer_sync_interval or 15.0))
-    logger.info("Direct peer integration active: peers=%s (interval=%.1fs)", list(parse_peer_nodes().keys()), interval)
+    logger.info(
+        "Direct peer integration active: peers=%s (health=%.1fs, usage=%.0fs, models=startup-once)",
+        list(parse_peer_nodes().keys()),
+        interval,
+        USAGE_SYNC_INTERVAL_SEC,
+    )
     while True:
         try:
+            peers = parse_peer_nodes()
             now_m = time.monotonic()
-            fresh = (now_m - _last_fresh_sync) >= 180.0
-            await sync_all_peers(fresh=fresh)
-            if fresh:
-                _last_fresh_sync = now_m
+            need_usage = (now_m - _last_usage_sync) >= USAGE_SYNC_INTERVAL_SEC
+
+            async def _tick_peer(pid: str, url: str) -> None:
+                if pid not in _initialized_peers:
+                    # Initial startup sync once (loads models + initial usage)
+                    await sync_single_peer(pid, url, fresh=False)
+                else:
+                    # Lightweight 15s heartbeat via GET /health (0 subprocesses!)
+                    await heartbeat_single_peer(pid, url)
+                    if need_usage:
+                        await sync_peer_usage(pid, url, fresh=False)
+
+            if peers:
+                await asyncio.gather(*(_tick_peer(pid, url) for pid, url in peers.items()))
+                if need_usage:
+                    _last_usage_sync = now_m
             await _dispatch_pending_queued_jobs()
         except asyncio.CancelledError:
             raise

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from typing import Any
 import urllib.parse
+import urllib.request
+import uuid
 
-from app.a2a_client import A2AClientError, AsyncA2AClient
 from app.adapters.base import AdapterResult, AgentAdapter
 from app.config import settings
 from app.peer_direct import _peer_request, _pick_best_peer, parse_peer_nodes
@@ -52,12 +54,10 @@ class A2AAdapter(AgentAdapter):
                         return res
                     logger.warning("Direct peer %s failed (%s); falling back to simulator (mock mode).", chosen, res.error)
 
-        # 2) External HTTP A2A endpoint (standard /.well-known/agent.json + POST /tasks/send)
+        # 2) External HTTP A2A endpoint (stdlib urllib, zero httpx dependency)
         if endpoint.startswith(("http://", "https://")):
             try:
-                client = AsyncA2AClient(endpoint, timeout=45.0)
-                await client.discover()
-                text = await client.send_task(full_prompt)
+                text = await asyncio.to_thread(self._send_a2a_http_blocking, endpoint, full_prompt)
                 if text.strip():
                     return AdapterResult(
                         ok=True,
@@ -67,7 +67,7 @@ class A2AAdapter(AgentAdapter):
                     )
                 if not settings.use_mock_agents:
                     return AdapterResult(ok=False, output="", mode="a2a_http", error="빈 응답이 반환되었습니다.")
-            except A2AClientError as exc:
+            except Exception as exc:
                 if not settings.use_mock_agents:
                     return AdapterResult(ok=False, output="", mode="a2a_http", error=str(exc))
                 logger.warning("External A2A endpoint %s failed (%s); falling back to simulator (mock mode).", endpoint, exc)
@@ -91,6 +91,31 @@ class A2AAdapter(AgentAdapter):
             f"{revision_block}"
         )
         return AdapterResult(ok=True, output=draft, mode="simulator", conversation_id=conversation_id)
+
+    @staticmethod
+    def _send_a2a_http_blocking(base_url: str, prompt: str) -> str:
+        url = base_url.rstrip("/") + "/tasks/send"
+        body = json.dumps(
+            {
+                "id": f"a2a_{uuid.uuid4().hex[:10]}",
+                "message": {"role": "user", "parts": [{"type": "text", "text": prompt}]},
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=45.0) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        parts = []
+        for art in data.get("artifacts") or []:
+            for p in art.get("parts") or []:
+                if isinstance(p, dict) and p.get("text"):
+                    parts.append(str(p["text"]))
+        if not parts:
+            msg = data.get("status", {}).get("message") or data.get("message") or {}
+            for p in msg.get("parts") or []:
+                if isinstance(p, dict) and p.get("text"):
+                    parts.append(str(p["text"]))
+        return "\n".join(parts).strip()
 
     async def _execute_peer_direct(
         self,

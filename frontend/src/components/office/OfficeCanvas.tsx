@@ -167,7 +167,7 @@ export function OfficeCanvas({
         </div>
       </div>
 
-      <div className="overflow-auto rounded-2xl border border-slate-200 shadow-inner">
+      <div className="max-h-[calc(100dvh-16rem)] overflow-auto rounded-2xl border border-slate-200 shadow-inner">
         <div
           ref={canvasRef}
           onPointerMove={handlePointerMove}
@@ -372,6 +372,7 @@ export function OfficeCanvas({
                 )}
 
                 {(agent.conn_type === "DB브릿지" ||
+                  agent.conn_type === "이메일브릿지" ||
                   agent.conn_type === "브릿지" ||
                   agent.conn_type === "커넥터" ||
                   EXTERNAL_BRIDGE_KEYS.has((agent.preset_key || "").toLowerCase())) && (
@@ -382,9 +383,14 @@ export function OfficeCanvas({
                         e.stopPropagation();
                         onOpenDbBridge?.(agent);
                       }}
-                      className="inline-flex flex-1 items-center justify-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2 py-1 text-[10px] font-semibold text-[#2563EB] hover:bg-blue-100"
+                      className={`inline-flex flex-1 items-center justify-center gap-1 rounded-md border px-2 py-1 text-[10px] font-semibold ${
+                        agent.conn_type === "이메일브릿지"
+                          ? "border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100"
+                          : "border-blue-200 bg-blue-50 text-[#2563EB] hover:bg-blue-100"
+                      }`}
                     >
-                      <Database className="h-2.5 w-2.5" /> DB 브릿지 조회
+                      <Database className="h-2.5 w-2.5" />
+                      {agent.conn_type === "이메일브릿지" ? "이메일·DB 브릿지" : "DB 브릿지 조회"}
                     </button>
                   </div>
                 )}

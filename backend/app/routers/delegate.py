@@ -7,21 +7,17 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
-from app.adapters.bridge_adapters import EXTERNAL_BRIDGE_REGISTRY
 from app.config import settings
 from app.db import get_db
 from app.events import broker
 from app.guardrails import guardrails
-from app.queue_db import queue_db
-from app.queue_sync import enqueue_external_work_order
+from app.queue_sync import EXTERNAL_BRIDGE_REGISTRY, enqueue_external_work_order
 from app.routers.office import TaskCreateRequest, _add_task_event, _row_to_agent, create_office_task
 from app.security import require_auth
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/delegate", tags=["delegate"], dependencies=[Depends(require_auth)])
-
-_LIVE_ENDPOINT_PREFIXES = ("peer://", "http://", "https://")
 
 
 class DelegateRequest(BaseModel):
@@ -30,17 +26,10 @@ class DelegateRequest(BaseModel):
     title: str = Field(default="", max_length=120)
     require_approval: bool = Field(default=True)
     attachments: list[dict[str, str]] = Field(default_factory=list, max_length=10)
-    ttl_minutes: int = Field(default=30, ge=1, le=1440)
 
 
 def _classify_target(agent: dict[str, Any]) -> dict[str, str]:
-    """Decide how an Office agent should receive work from the Agy Console.
-
-    mode:
-      - "task"            : live execution (Direct Peer / A2A HTTP / simulator) via office task engine
-      - "handoff_manual"  : copy-paste bridge handoff (consumer apps without public API)
-      - "handoff_webhook" : outbound webhook + signed callback
-    """
+    """Decide how an Office agent should receive work from the Agy Console."""
     endpoint = str(agent.get("endpoint") or "").strip()
     preset = str(agent.get("preset_key") or "").strip().lower()
     conn_type = str(agent.get("conn_type") or "A2A")
@@ -50,6 +39,10 @@ def _classify_target(agent: dict[str, Any]) -> dict[str, str]:
 
     if has_live_peer:
         return {"mode": "task", "slug": "", "label": "즉시 실행 (OAuth Peer)"}
+
+    if conn_type == "이메일브릿지" or endpoint.startswith("mailto:"):
+        slug = meta.slug if meta is not None else (preset or str(agent.get("id") or "email").lower())
+        return {"mode": "email_bridge", "slug": slug, "label": f"이메일브릿지 (@{slug})"}
 
     if conn_type in ("DB브릿지", "브릿지", "커넥터") or meta is not None:
         slug = meta.slug if meta is not None else (preset or str(agent.get("id") or "external").lower())
@@ -146,6 +139,10 @@ async def delegate_to_external_agent(payload: DelegateRequest) -> dict[str, Any]
     tid = f"tsk_{uuid.uuid4().hex[:8]}"
     now_iso = settings.now_iso()
 
+    use_email = cls["mode"] == "email_bridge"
+    ep = str(agent.get("endpoint") or "").strip()
+    email_to = ep[len("mailto:"):].strip() if ep.startswith("mailto:") else ""
+
     wo = await enqueue_external_work_order(
         title=title,
         prompt=prompt,
@@ -156,6 +153,8 @@ async def delegate_to_external_agent(payload: DelegateRequest) -> dict[str, Any]
         cost_tier="standard" if cls["slug"] in ("muse", "manus") else "oauth_free",
         input_files=att_paths,
         require_approval=payload.require_approval,
+        save_email_draft=use_email,
+        email_to=email_to,
     )
 
     async with get_db() as db:
@@ -206,7 +205,7 @@ async def delegate_to_external_agent(payload: DelegateRequest) -> dict[str, Any]
 
 @router.get("/recent")
 async def list_recent_delegations(limit: int = Query(default=8, ge=1, le=30)) -> list[dict[str, Any]]:
-    """Merged recent Office tasks + bridge handoffs for the Agy Console delegation panel."""
+    """Recent Office tasks for the Agy Console delegation panel."""
     async with get_db() as db:
         t_cur = await db.execute(
             """
@@ -218,40 +217,17 @@ async def list_recent_delegations(limit: int = Query(default=8, ge=1, le=30)) ->
         )
         t_rows = await t_cur.fetchall()
         await t_cur.close()
-        h_cur = await db.execute(
-            "SELECT id, display_name, status, handoff_mode, result_payload, created_at, expires_at FROM bridge_handoffs ORDER BY created_at DESC LIMIT ?",
-            (limit,),
-        )
-        h_rows = await h_cur.fetchall()
-        await h_cur.close()
 
-    items: list[dict[str, Any]] = []
-    for r in t_rows:
-        items.append(
-            {
-                "kind": "task",
-                "id": str(r["id"]),
-                "title": str(r["title"]),
-                "agent_name": str(r["agent_name"] or "자동 배정"),
-                "state": str(r["state"]),
-                "progress": int(r["progress"] or 0),
-                "preview": str(r["draft_output"] or "")[:200],
-                "created_at": str(r["created_at"]),
-            }
-        )
-    for r in h_rows:
-        items.append(
-            {
-                "kind": "handoff",
-                "id": str(r["id"]),
-                "title": f"[{r['display_name']}] 외부 핸드오프",
-                "agent_name": str(r["display_name"]),
-                "state": str(r["status"]),
-                "progress": 100 if str(r["status"]) == "completed" else 0,
-                "preview": str(r["result_payload"] or "")[:200],
-                "created_at": str(r["created_at"]),
-                "mode": str(r["handoff_mode"]),
-            }
-        )
-    items.sort(key=lambda x: x["created_at"], reverse=True)
-    return items[:limit]
+    return [
+        {
+            "kind": "task",
+            "id": str(r["id"]),
+            "title": str(r["title"]),
+            "agent_name": str(r["agent_name"] or "자동 배정"),
+            "state": str(r["state"]),
+            "progress": int(r["progress"] or 0),
+            "preview": str(r["draft_output"] or "")[:200],
+            "created_at": str(r["created_at"]),
+        }
+        for r in t_rows
+    ]

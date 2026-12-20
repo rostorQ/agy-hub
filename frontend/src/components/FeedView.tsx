@@ -1354,9 +1354,9 @@ export function FeedView({
 
       {/* Master-Detail Card Layout (compact 4:8 on xl+, 5:7 on lg) */}
       <div className="grid items-start gap-4 lg:grid-cols-12 lg:gap-5">
-        {/* Left Compact List Card */}
+        {/* Left Compact List Card (independent desktop scroll) */}
         <Card
-          className={`min-w-0 lg:col-span-5 xl:col-span-4 ${
+          className={`min-w-0 lg:col-span-5 lg:max-h-[calc(100dvh-7.5rem)] lg:overflow-y-auto xl:col-span-4 ${
             selectedMsg ? "hidden lg:block" : "block"
           }`}
         >

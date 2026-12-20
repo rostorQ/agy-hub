@@ -163,7 +163,7 @@ CREATE TABLE IF NOT EXISTS office_agents (
     name        TEXT NOT NULL,
     role        TEXT NOT NULL,
     preset_key  TEXT NOT NULL DEFAULT '',
-    conn_type   TEXT NOT NULL DEFAULT 'A2A' CHECK (conn_type IN ('A2A', 'MCP', 'DB브릿지', '브릿지', '커넥터')),
+    conn_type   TEXT NOT NULL DEFAULT 'A2A' CHECK (conn_type IN ('A2A', 'MCP', 'DB브릿지', '이메일브릿지', '브릿지', '커넥터')),
     endpoint    TEXT NOT NULL DEFAULT '',
     status      TEXT NOT NULL DEFAULT 'idle' CHECK (status IN ('idle', 'working', 'input-required', 'paused', 'failed')),
     enabled     INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
@@ -264,63 +264,6 @@ CREATE TABLE IF NOT EXISTS office_artifact_versions (
 
 CREATE INDEX IF NOT EXISTS idx_office_art_ver
     ON office_artifact_versions (artifact_id, version_no DESC);
-
-CREATE TABLE IF NOT EXISTS bridge_handoffs (
-    id                  TEXT PRIMARY KEY,
-    run_id              TEXT,
-    agent_slug          TEXT NOT NULL,
-    display_name        TEXT NOT NULL,
-    adapter_type        TEXT NOT NULL CHECK (adapter_type IN ('bridge', 'connector', 'webhook', 'a2a')),
-    handoff_mode        TEXT NOT NULL CHECK (handoff_mode IN ('manual_copy', 'webhook')),
-    status              TEXT NOT NULL CHECK (status IN ('pending', 'sent', 'completed', 'timeout', 'cancelled')),
-    prompt_payload      TEXT NOT NULL,
-    result_payload      TEXT,
-    callback_token_hash TEXT,
-    webhook_url         TEXT,
-    expires_at          TEXT NOT NULL,
-    completed_at        TEXT,
-    created_at          TEXT NOT NULL,
-    updated_at          TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_bridge_handoffs_status
-    ON bridge_handoffs (status, expires_at);
-
-CREATE TABLE IF NOT EXISTS work_orders (
-    id                         TEXT PRIMARY KEY,
-    idempotency_key            TEXT UNIQUE,
-    title                      TEXT NOT NULL,
-    prompt                     TEXT NOT NULL,
-    role_tag                   TEXT NOT NULL DEFAULT 'general',
-    required_capabilities_json TEXT NOT NULL DEFAULT '[]',
-    cost_tier                  TEXT NOT NULL DEFAULT 'oauth_free'
-                               CHECK (cost_tier IN ('oauth_free', 'standard', 'premium')),
-    priority                   INTEGER NOT NULL DEFAULT 5 CHECK (priority BETWEEN 1 AND 10),
-    depends_on_json            TEXT NOT NULL DEFAULT '[]',
-    input_files_json           TEXT NOT NULL DEFAULT '[]',
-    expected_output            TEXT NOT NULL DEFAULT 'markdown_report',
-    acceptance_criteria        TEXT NOT NULL DEFAULT '',
-    require_approval           INTEGER NOT NULL DEFAULT 0 CHECK (require_approval IN (0, 1)),
-    status                     TEXT NOT NULL DEFAULT 'pending'
-                               CHECK (status IN ('blocked', 'pending', 'working', 'input-required', 'completed', 'dead', 'cancelled')),
-    claimed_by                 TEXT NOT NULL DEFAULT '',
-    lease_until                TEXT,
-    retry_count                INTEGER NOT NULL DEFAULT 0,
-    max_retries                INTEGER NOT NULL DEFAULT 3,
-    result_markdown            TEXT NOT NULL DEFAULT '',
-    output_file_path           TEXT NOT NULL DEFAULT '',
-    quality_report_json        TEXT NOT NULL DEFAULT '{}',
-    last_error                 TEXT NOT NULL DEFAULT '',
-    created_at                 TEXT NOT NULL,
-    updated_at                 TEXT NOT NULL,
-    completed_at               TEXT
-);
-
-CREATE INDEX IF NOT EXISTS idx_work_orders_status_prio
-    ON work_orders (status, priority DESC, created_at ASC);
-
-CREATE INDEX IF NOT EXISTS idx_work_orders_lease
-    ON work_orders (status, lease_until);
 
 CREATE TABLE IF NOT EXISTS message_rules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -523,11 +466,11 @@ async def init_db() -> None:
             else:
                 logger.error("APP_PIN_RAW is invalid (%s); PIN remains unconfigured.", err)
 
-        # Idempotent migration: widen office_agents.conn_type CHECK to allow 'DB브릿지' on existing DBs
+        # Idempotent migration: widen office_agents.conn_type CHECK to allow 'DB브릿지', '이메일브릿지' on existing DBs
         oa_cur = await db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='office_agents'")
         oa_row = await oa_cur.fetchone()
         await oa_cur.close()
-        if oa_row and "DB브릿지" not in str(oa_row["sql"] or ""):
+        if oa_row and ("DB브릿지" not in str(oa_row["sql"] or "") or "이메일브릿지" not in str(oa_row["sql"] or "")):
             await db.execute("PRAGMA foreign_keys = OFF;")
             await db.executescript(
                 """
@@ -536,7 +479,7 @@ async def init_db() -> None:
                     name        TEXT NOT NULL,
                     role        TEXT NOT NULL,
                     preset_key  TEXT NOT NULL DEFAULT '',
-                    conn_type   TEXT NOT NULL DEFAULT 'A2A' CHECK (conn_type IN ('A2A', 'MCP', 'DB브릿지', '브릿지', '커넥터')),
+                    conn_type   TEXT NOT NULL DEFAULT 'A2A' CHECK (conn_type IN ('A2A', 'MCP', 'DB브릿지', '이메일브릿지', '브릿지', '커넥터')),
                     endpoint    TEXT NOT NULL DEFAULT '',
                     status      TEXT NOT NULL DEFAULT 'idle' CHECK (status IN ('idle', 'working', 'input-required', 'paused', 'failed')),
                     enabled     INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
@@ -551,7 +494,7 @@ async def init_db() -> None:
                 """
             )
             await db.execute("PRAGMA foreign_keys = ON;")
-            logger.info("Migrated office_agents.conn_type CHECK constraint to include 'DB브릿지'.")
+            logger.info("Migrated office_agents.conn_type CHECK constraint to include 'DB브릿지' and '이메일브릿지'.")
 
         # Seed default AI Office Command Center starter agents once
         office_seeded = await get_setting(db, "office_seeded")

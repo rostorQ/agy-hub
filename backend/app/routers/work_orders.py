@@ -822,6 +822,12 @@ async def complete_work_order(order_id: str, payload: WorkOrderCompleteRequest) 
     if final_status == "completed":
         output_ref = updated["output_file_path"] or str(_queue_root() / "done" / f"{order_id}.md")
         unlocked = await _unlock_dependent_orders(order_id, output_ref)
+        try:
+            from app.email_bridge import maybe_save_completed_answer_to_email_draft
+
+            await maybe_save_completed_answer_to_email_draft(updated, completed_by=payload.agent_id.strip())
+        except Exception as exc:
+            logger.debug("Email draft answer save skipped for %s: %s", order_id, exc)
     await sync_completed_work_order_to_office(order_id)
     await broker.publish("queue.completed", {"id": order_id, "status": final_status, "unlocked": unlocked})
     return {"order": updated, "quality_passed": True, "unlocked": unlocked}
@@ -1118,3 +1124,128 @@ async def launch_workflow_template(payload: WorkflowTemplateLaunchRequest) -> di
         prev_id = order["id"]
 
     return {"run_id": run_id, "template_id": tpl["id"], "orders": created}
+
+
+# ---------------------------------------------------------------------------
+# Email Bridge (임시보관함 초안 저장 & 회신 자동 수집)
+# ---------------------------------------------------------------------------
+
+
+class EmailInboxSimulateRequest(BaseModel):
+    subject: str = Field(default="", max_length=200)
+    body: str = Field(min_length=1, max_length=20000)
+    from_addr: str = Field(default="", max_length=200)
+
+
+class EmailDraftReplyRequest(BaseModel):
+    order_id: str = Field(min_length=3, max_length=64)
+    draft_body: str = Field(min_length=1, max_length=50000)
+    actor: str = Field(default="email-bridge", max_length=80)
+
+
+@router.get("/email-bridge/status", dependencies=[Depends(require_queue_caller)])
+async def get_email_bridge_status() -> dict[str, Any]:
+    from app.email_bridge import ANSWER_MARKER, get_drafts_cursor, is_email_bridge_configured
+
+    drafts_count, drafts_uidnext = await get_drafts_cursor()
+    rows = await queue_db.fetch_all(
+        """
+        SELECT id, order_id, direction, external_ref, delivery_status, raw_payload, created_at
+        FROM channel_deliveries
+        WHERE channel_type = 'email'
+        ORDER BY created_at DESC
+        LIMIT 20
+        """
+    )
+    deliveries = [
+        {
+            "id": str(r["id"]),
+            "order_id": str(r["order_id"]),
+            "direction": str(r["direction"]),
+            "external_ref": str(r.get("external_ref") or ""),
+            "status": str(r.get("delivery_status") or "sent"),
+            "payload": _parse_json_dict(r.get("raw_payload")),
+            "created_at": str(r["created_at"]),
+        }
+        for r in rows
+    ]
+    return {
+        "enabled": bool(settings.email_bridge_enabled),
+        "configured": is_email_bridge_configured(),
+        "imap_host": settings.email_bridge_imap_host or "",
+        "imap_port": int(settings.email_bridge_imap_port or 993),
+        "imap_user": settings.email_bridge_user or "",
+        "drafts_folder": settings.email_bridge_drafts_folder or "(자동 감지)",
+        "drafts_count": drafts_count if drafts_count >= 0 else 0,
+        "drafts_uidnext": drafts_uidnext,
+        "inbox_folder": settings.email_bridge_inbox_folder or "INBOX",
+        "answer_marker": ANSWER_MARKER,
+        "recent_deliveries": deliveries,
+    }
+
+
+@router.post("/email-bridge/sync", dependencies=[Depends(require_queue_caller)])
+async def trigger_email_bridge_sync() -> dict[str, Any]:
+    from app.email_bridge import sync_email_bridge
+
+    return await sync_email_bridge()
+
+
+@router.post("/email-bridge/simulate-inbox", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_queue_caller)])
+async def simulate_email_bridge_inbox(payload: EmailInboxSimulateRequest) -> dict[str, Any]:
+    """Parse an email (작업명 / 워크대상), enqueue a work order, and save a reply draft to 임시보관함."""
+    from app.email_bridge import parse_inbox_work_email, save_work_order_to_email_draft
+
+    parsed = parse_inbox_work_email(payload.subject, payload.body)
+    if not parsed:
+        raise HTTPException(
+            status_code=400,
+            detail="이메일 본문에 '작업명: ...' 또는 '워크대상: ...' 형식이 필요합니다.",
+        )
+
+    order = await create_work_order(
+        WorkOrderCreateRequest(
+            title=parsed["title"],
+            prompt=parsed["prompt"],
+            role_tag=parsed["role_tag"],
+            cost_tier="standard",
+            priority=7,
+        )
+    )
+    draft = await save_work_order_to_email_draft(
+        order_id=order["id"],
+        title=parsed["title"],
+        role_tag=parsed["role_tag"],
+        prompt=parsed["prompt"],
+        to_addr=payload.from_addr.strip(),
+    )
+    return {"ok": True, "order": order, "draft": draft}
+
+
+@router.post("/email-bridge/submit-draft-reply", dependencies=[Depends(require_queue_caller)])
+async def submit_email_draft_reply(payload: EmailDraftReplyRequest) -> dict[str, Any]:
+    """Extract the filled-in answer from a draft body and complete the linked work order."""
+    from app.email_bridge import extract_answer_from_draft
+
+    answer = extract_answer_from_draft(payload.draft_body)
+    if not answer:
+        # Fallback: if user pasted pure answer without marker, accept it directly
+        answer = payload.draft_body.strip()
+    if not answer:
+        raise HTTPException(status_code=400, detail="임시보관함 초안에 작성된 답변이 비어 있습니다.")
+
+    completed = await complete_work_order(
+        payload.order_id.strip(),
+        WorkOrderCompleteRequest(
+            agent_id=payload.actor.strip() or "email-bridge",
+            result_markdown=answer,
+            summary=answer[:180],
+        ),
+    )
+    return {
+        "ok": True,
+        "order": completed.get("order", completed) if isinstance(completed, dict) else completed,
+        "quality_passed": completed.get("quality_passed", True) if isinstance(completed, dict) else True,
+        "extracted_length": len(answer),
+    }
+

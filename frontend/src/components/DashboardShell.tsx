@@ -6,6 +6,8 @@ import {
   Inbox,
   LayoutGrid,
   Lock,
+  PanelLeftClose,
+  PanelLeftOpen,
   RefreshCw,
   Search,
   Settings,
@@ -102,6 +104,42 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
     setActiveTab("office");
     setOfficeSignal((n) => n + 1);
   }, []);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem("agy_hub_sidebar_collapsed_v1");
+      if (saved === "1") return true;
+      if (saved === "0") return false;
+      return window.innerWidth < 1280;
+    } catch {
+      return false;
+    }
+  });
+  const toggleSidebarCollapsed = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem("agy_hub_sidebar_collapsed_v1", next ? "1" : "0");
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  // Shortcut '[' to toggle desktop sidebar collapse when not typing
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey || e.key !== "[") return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if ((e.target as HTMLElement | null)?.isContentEditable) return;
+      e.preventDefault();
+      toggleSidebarCollapsed();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [toggleSidebarCollapsed]);
+
   const refreshTimerRef = useRef<number | null>(null);
   const esRef = useRef<EventSource | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
@@ -439,25 +477,6 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
             targetTab: "office",
             variant: "error",
           });
-        } else if (ev.type === "handoff-ready") {
-          showToast({
-            title: "외부 핸드오프 준비됨",
-            subtitle: `${data.message ?? "오피스 › DB 브릿지 메뉴에서 대기 중인 외부 작업을 확인하세요."}`,
-            targetTab: "office",
-          });
-        } else if (ev.type === "handoff-completed") {
-          showToast({
-            title: "외부 핸드오프 완료",
-            subtitle: "최종 Markdown 보고서가 산출물에 저장되었습니다.",
-            targetTab: "office",
-          });
-        } else if (ev.type === "handoff-timeout") {
-          showToast({
-            title: "외부 핸드오프 시간 만료",
-            subtitle: "수동 결과 등록 또는 재발송이 필요합니다.",
-            targetTab: "office",
-            variant: "error",
-          });
         } else if (ev.type === "office.input_required" || data.state === "input-required") {
           showToast({
             title: "오피스 결재 대기",
@@ -480,9 +499,7 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
     es.addEventListener("office.paused", onOfficeEvent as EventListener);
     es.addEventListener("office.budget_exceeded", onOfficeEvent as EventListener);
     es.addEventListener("office.killed", onOfficeEvent as EventListener);
-    es.addEventListener("handoff-ready", onOfficeEvent as EventListener);
-    es.addEventListener("handoff-completed", onOfficeEvent as EventListener);
-    es.addEventListener("handoff-timeout", onOfficeEvent as EventListener);
+    es.addEventListener("office.director_dispatched", onOfficeEvent as EventListener);
     es.addEventListener("queue.created", onOfficeEvent as EventListener);
     es.addEventListener("queue.claimed", onOfficeEvent as EventListener);
     es.addEventListener("queue.completed", onOfficeEvent as EventListener);
@@ -857,7 +874,7 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
   }, [unreadTotal, summary?.app_name]);
 
   return (
-    <div className="flex min-h-[100dvh] bg-canvas text-slate-900">
+    <div className="flex min-h-[100dvh] bg-canvas text-slate-900 md:h-[100dvh] md:overflow-hidden">
       <Toast
         toast={toast}
         onSelect={(item) => {
@@ -876,20 +893,26 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
         buildQueryItem={buildPaletteQueryItem}
       />
 
-      {/* Left Fixed Light Sidebar (Desktop md+) */}
-      <aside className="hidden w-64 shrink-0 flex-col justify-between border-r border-slate-200/80 bg-white/90 backdrop-blur-md md:sticky md:top-0 md:flex md:h-[100dvh]">
-        <div className="flex flex-col overflow-y-auto p-4">
-          {/* Brand Header + Quick Refresh */}
-          <div className="mb-4 flex items-center justify-between gap-2 px-1">
-            <div className="flex min-w-0 items-center gap-2.5">
+      {/* Left Collapsible Light Sidebar (Desktop md+: 220px <-> 64px icon rail) */}
+      <aside
+        className={`hidden shrink-0 flex-col justify-between border-r border-slate-200/80 bg-white/90 backdrop-blur-md transition-[width] duration-150 md:flex md:h-[100dvh] ${
+          sidebarCollapsed ? "w-16" : "w-[220px]"
+        }`}
+      >
+        <div className={`flex flex-col overflow-y-auto ${sidebarCollapsed ? "items-center p-2.5" : "p-3.5"}`}>
+          {/* Brand Header + Collapse + Quick Refresh */}
+          <div className={`mb-3 flex items-center gap-1.5 ${sidebarCollapsed ? "flex-col" : "justify-between px-1"}`}>
+            <div className="flex min-w-0 items-center gap-2">
               <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-slate-900 text-xs font-bold text-white shadow-sm ring-2 ring-slate-900/5">
                 A
               </div>
-              <span className="truncate text-[14.5px] font-bold tracking-[-0.02em] text-slate-900">
-                {summary?.app_name ?? "Agy Hub"}
-              </span>
+              {!sidebarCollapsed && (
+                <span className="truncate text-[14px] font-bold tracking-[-0.02em] text-slate-900">
+                  {summary?.app_name ?? "Agy Hub"}
+                </span>
+              )}
             </div>
-            <div className="flex shrink-0 items-center gap-1.5">
+            <div className={`flex shrink-0 items-center ${sidebarCollapsed ? "flex-col gap-1" : "gap-1"}`}>
               <span
                 className={`h-2 w-2 rounded-full ${
                   !isOnline
@@ -906,27 +929,84 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
                     : "재연결 중"
                 }
               />
+              {!sidebarCollapsed && (
+                <button
+                  type="button"
+                  onClick={() => setPaletteOpen(true)}
+                  className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-slate-900"
+                  title="명령 팔레트 (Ctrl+K)"
+                  aria-label="명령 팔레트 열기"
+                >
+                  <Command className="h-3.5 w-3.5" />
+                </button>
+              )}
+              {!sidebarCollapsed && (
+                <button
+                  type="button"
+                  disabled={refreshing}
+                  onClick={handleGlobalRefresh}
+                  className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
+                  title="전체 새로고침"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
+                </button>
+              )}
               <button
                 type="button"
-                onClick={() => setPaletteOpen(true)}
+                onClick={toggleSidebarCollapsed}
                 className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-slate-900"
-                title="명령 팔레트 (Ctrl+K)"
-                aria-label="명령 팔레트 열기"
+                title={sidebarCollapsed ? "사이드바 펼치기 ([)" : "사이드바 접기 ([)"}
+                aria-label={sidebarCollapsed ? "사이드바 펼치기" : "사이드바 접기"}
               >
-                <Command className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                disabled={refreshing}
-                onClick={handleGlobalRefresh}
-                className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
-                title="전체 새로고침"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
+                {sidebarCollapsed ? <PanelLeftOpen className="h-3.5 w-3.5" /> : <PanelLeftClose className="h-3.5 w-3.5" />}
               </button>
             </div>
           </div>
 
+          {sidebarCollapsed ? (
+            <nav className="mt-1 flex flex-col items-center gap-1.5" aria-label="주 메뉴">
+              {(
+                [
+                  { id: "feed", label: "알림함", icon: Inbox, badge: sidebarFeedBadge, badgeCls: "bg-slate-900 text-white" },
+                  { id: "agy", label: "Agy 콘솔", icon: Terminal, badge: activeAgyJobs, badgeCls: "bg-sky-500 text-white" },
+                  { id: "office", label: "오피스", icon: LayoutGrid, badge: officePendingCount, badgeCls: "bg-amber-500 text-white" },
+                  { id: "usage", label: "사용량", icon: Gauge, badge: 0, badgeCls: "" },
+                  { id: "artifacts", label: "파일함", icon: FolderOpen, badge: 0, badgeCls: "" },
+                  { id: "settings", label: "설정", icon: Settings, badge: 0, badgeCls: "" },
+                ] as const
+              ).map((item) => {
+                const Icon = item.icon;
+                const active = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    title={item.label}
+                    aria-label={item.label}
+                    onClick={() => {
+                      if (item.id === "settings") setSettingsSection("general");
+                      setActiveTab(item.id);
+                    }}
+                    className={`relative flex h-10 w-10 items-center justify-center rounded-xl transition ${
+                      active
+                        ? "bg-slate-900 text-white shadow-sm"
+                        : "text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+                    }`}
+                  >
+                    <Icon className="h-4 w-4" />
+                    {item.badge > 0 && (
+                      <span
+                        className={`absolute -right-0.5 -top-0.5 rounded-full px-1 font-mono text-[9px] font-bold leading-4 ${item.badgeCls}`}
+                      >
+                        {item.badge}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
+          ) : (
+            <>
           {/* Sidebar Feed Search ('/' shortcut) */}
           <div className="relative mb-5">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
@@ -1159,10 +1239,13 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
               </div>
             </div>
           )}
+            </>
+          )}
         </div>
 
         {/* Bottom Workspace Status Footer + Lock Action */}
-        <div className="space-y-2 border-t border-slate-200/80 p-3.5">
+        <div className={`space-y-2 border-t border-slate-200/80 ${sidebarCollapsed ? "p-2" : "p-3.5"}`}>
+          {!sidebarCollapsed && (
           <div className="rounded-xl border border-slate-200/80 bg-slate-50/80 px-3 py-2.5">
             <div className="flex items-center justify-between gap-2">
               <p className="truncate text-xs font-semibold text-slate-800">
@@ -1195,20 +1278,22 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
                 : "Asia/Seoul"}
             </p>
           </div>
+          )}
           <button
             type="button"
             disabled={locking}
             onClick={() => void handleLock()}
+            title="화면 잠금"
             className="flex h-9 w-full items-center justify-center gap-1.5 rounded-control border border-slate-200/90 bg-surface text-xs font-medium text-slate-700 shadow-sm transition hover:border-rose-300 hover:bg-rose-50 hover:text-rose-700 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Lock className="h-3.5 w-3.5" />
-            {locking ? "잠금 중..." : "화면 잠금"}
+            {!sidebarCollapsed && (locking ? "잠금 중..." : "화면 잠금")}
           </button>
         </div>
       </aside>
 
-      {/* Right Main Column */}
-      <div className="flex min-w-0 flex-1 flex-col pb-[calc(4.5rem+env(safe-area-inset-bottom))] md:pb-0">
+      {/* Right Main Column (independent vertical scroll on md+) */}
+      <div className="flex min-w-0 flex-1 flex-col pb-[calc(4.5rem+env(safe-area-inset-bottom))] md:h-[100dvh] md:overflow-y-auto md:pb-0">
         {/* Compact Mobile-Only Utility Bar with Safe Area Top */}
         <header className="sticky top-0 z-20 border-b border-slate-200/80 bg-white/90 pt-[env(safe-area-inset-top)] backdrop-blur-md md:hidden">
           <div className="flex h-12 items-center justify-between gap-2 px-4">
@@ -1299,8 +1384,12 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
           </div>
         )}
 
-        {/* Main Workspace Canvas */}
-        <main className="mx-auto w-full max-w-[1360px] flex-1 px-3 py-3 md:px-4 md:py-6 lg:px-8">
+        {/* Main Workspace Canvas (expanded width for productivity views) */}
+        <main
+          className={`mx-auto w-full flex-1 px-2.5 py-2.5 md:px-5 md:py-4 lg:px-6 ${
+            activeTab === "office" || activeTab === "artifacts" ? "max-w-none" : "max-w-[1600px]"
+          }`}
+        >
           {activeTab === "feed" && (
             <FeedView
               topics={summary?.topics ?? []}
@@ -1411,11 +1500,16 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
             }`}
           >
             <span
-              className={`flex h-7 w-11 items-center justify-center rounded-full transition ${
+              className={`relative flex h-7 w-11 items-center justify-center rounded-full transition ${
                 activeTab === "office" ? "bg-slate-900/[0.08] text-slate-900" : ""
               }`}
             >
               <LayoutGrid className="h-5 w-5" />
+              {officePendingCount > 0 && (
+                <span className="absolute right-0.5 top-0 rounded-full bg-amber-500 px-1.5 font-mono text-[9px] font-bold leading-4 tabular-nums text-white">
+                  {officePendingCount}
+                </span>
+              )}
             </span>
             오피스
           </button>
