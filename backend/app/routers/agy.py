@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from app.config import settings
 from app.db import get_db
 from app.events import broker
+from app.peer_direct import cancel_direct_job, schedule_direct_dispatch
 from app.routers.messages import ingest_message
 from app.security import require_auth, require_worker_auth
 
@@ -20,6 +21,7 @@ class AgyJobCreateRequest(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=20000)
     target_worker: str = Field(default="any", max_length=64)
     conversation_id: str = Field(default="", max_length=120)
+    model: str = Field(default="", max_length=100)
     attachments: list[dict[str, str]] = Field(default_factory=list, max_length=10)
 
 
@@ -168,12 +170,13 @@ async def create_agy_job(payload: AgyJobCreateRequest) -> dict:
     async with get_db() as db:
         cur = await db.execute(
             """
-            INSERT INTO agy_jobs (target_worker, conversation_id, prompt, status, attachments_json, created_at)
-            VALUES (?, ?, ?, 'queued', ?, ?)
+            INSERT INTO agy_jobs (target_worker, conversation_id, model, prompt, status, attachments_json, created_at)
+            VALUES (?, ?, ?, ?, 'queued', ?, ?)
             """,
             (
                 target,
                 payload.conversation_id.strip(),
+                payload.model.strip(),
                 payload.prompt.strip(),
                 attachments_json,
                 now_iso,
@@ -187,6 +190,7 @@ async def create_agy_job(payload: AgyJobCreateRequest) -> dict:
         await row_cur.close()
 
     await broker.publish("agy.job.created", job)
+    schedule_direct_dispatch(job_id)
     return job
 
 
@@ -219,6 +223,8 @@ async def cancel_agy_job(job_id: int) -> dict:
         await row_cur.close()
 
     await broker.publish("agy.job.updated", job)
+    if current == "running":
+        await cancel_direct_job(job_id)
     return job
 
 

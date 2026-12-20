@@ -758,6 +758,7 @@ export function createAgyJob(payload: {
   prompt: string;
   target_worker?: string;
   conversation_id?: string;
+  model?: string;
   attachments?: AttachmentItem[];
 }): Promise<AgyJob> {
   return requestJson("/api/agy/jobs", {

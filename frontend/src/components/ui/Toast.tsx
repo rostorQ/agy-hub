@@ -1,6 +1,6 @@
 import { AlertTriangle, CheckCircle2, X } from "lucide-react";
 
-export type ToastTab = "feed" | "agy" | "usage" | "artifacts" | "settings";
+export type ToastTab = "feed" | "agy" | "office" | "usage" | "artifacts" | "settings";
 
 export interface FloatingToast {
   id: number;

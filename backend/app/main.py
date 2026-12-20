@@ -5,13 +5,15 @@ from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app import __version__
 from app.config import settings
 from app.db import get_db, init_db
-from app.routers import agy, api_keys, auth, files, messages, ops, push, rules, system, topics
+from app.peer_direct import start_peer_sync, stop_peer_sync
+from app.routers import agy, api_keys, auth, bridges, delegate, files, messages, office, ops, push, rules, system, topics
 from app.webpush import ensure_vapid_keys
 
 logging.basicConfig(
@@ -25,7 +27,11 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     await init_db()
     async with get_db() as db:
         await ensure_vapid_keys(db)
-    yield
+    start_peer_sync()
+    try:
+        yield
+    finally:
+        await stop_peer_sync()
 
 
 app = FastAPI(
@@ -36,6 +42,16 @@ app = FastAPI(
     openapi_url=None,
     lifespan=lifespan,
 )
+
+_cors_origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()]
+if _cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_cors_origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
 
 @app.middleware("http")
@@ -62,6 +78,9 @@ app.include_router(rules.router)
 app.include_router(push.router)
 app.include_router(files.router)
 app.include_router(agy.router)
+app.include_router(office.router)
+app.include_router(bridges.router)
+app.include_router(delegate.router)
 app.include_router(ops.router)
 
 static_dir = settings.static_dir

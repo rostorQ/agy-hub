@@ -32,6 +32,23 @@ class Settings(BaseSettings):
     pin_lockout_minutes: int = 15
 
     workspace_work_dir: str = "/workspace/_work"
+    workspace_root_dir: str = "/workspace"
+
+    # Dev-only cross-origin allowlist (production serves UI + API from the same origin)
+    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+
+    # Direct Peer Daemon integration (no polling agy_bridge.py required)
+    peer_nodes: str = ""
+    peer_token: str = ""
+    peer_port: int = 8790
+    peer_sync_interval: float = 15.0
+
+    # Phase 2: Google ADK + A2A Agent Pipeline
+    use_mock_agents: bool = True
+    collector_agent_url: str = "http://127.0.0.1:8001"
+    writer_agent_url: str = "http://127.0.0.1:8002"
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-2.5-flash"
 
     @property
     def timezone(self) -> ZoneInfo:

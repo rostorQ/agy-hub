@@ -158,6 +158,120 @@ CREATE INDEX IF NOT EXISTS idx_agy_jobs_status_created
 CREATE INDEX IF NOT EXISTS idx_agy_jobs_target_status
     ON agy_jobs (target_worker, status, id ASC);
 
+CREATE TABLE IF NOT EXISTS office_agents (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    role        TEXT NOT NULL,
+    preset_key  TEXT NOT NULL DEFAULT '',
+    conn_type   TEXT NOT NULL DEFAULT 'A2A' CHECK (conn_type IN ('A2A', 'MCP', '브릿지', '커넥터')),
+    endpoint    TEXT NOT NULL DEFAULT '',
+    status      TEXT NOT NULL DEFAULT 'idle' CHECK (status IN ('idle', 'working', 'input-required', 'paused', 'failed')),
+    enabled     INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    pos_x       REAL NOT NULL DEFAULT 120,
+    pos_y       REAL NOT NULL DEFAULT 120,
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS office_edges (
+    id          TEXT PRIMARY KEY,
+    source_id   TEXT NOT NULL REFERENCES office_agents(id) ON DELETE CASCADE,
+    target_id   TEXT NOT NULL REFERENCES office_agents(id) ON DELETE CASCADE,
+    label       TEXT NOT NULL DEFAULT 'handoff',
+    style       TEXT NOT NULL DEFAULT 'dotted'
+);
+
+CREATE TABLE IF NOT EXISTS office_tasks (
+    id               TEXT PRIMARY KEY,
+    title            TEXT NOT NULL,
+    prompt           TEXT NOT NULL,
+    agent_id         TEXT REFERENCES office_agents(id) ON DELETE SET NULL,
+    state            TEXT NOT NULL DEFAULT 'submitted'
+                     CHECK (state IN ('submitted', 'working', 'input-required', 'completed', 'failed', 'paused')),
+    progress         INTEGER NOT NULL DEFAULT 0 CHECK (progress BETWEEN 0 AND 100),
+    require_approval INTEGER NOT NULL DEFAULT 1 CHECK (require_approval IN (0, 1)),
+    draft_output     TEXT NOT NULL DEFAULT '',
+    decision         TEXT NOT NULL DEFAULT '',
+    conversation_id  TEXT NOT NULL DEFAULT '',
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_office_tasks_state_created
+    ON office_tasks (state, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS office_task_events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id     TEXT NOT NULL REFERENCES office_tasks(id) ON DELETE CASCADE,
+    state       TEXT NOT NULL,
+    message     TEXT NOT NULL,
+    payload     TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_office_task_events_task
+    ON office_task_events (task_id, id ASC);
+
+CREATE TABLE IF NOT EXISTS office_artifacts (
+    id          TEXT PRIMARY KEY,
+    task_id     TEXT NOT NULL REFERENCES office_tasks(id) ON DELETE CASCADE,
+    agent_id    TEXT REFERENCES office_agents(id) ON DELETE SET NULL,
+    title       TEXT NOT NULL,
+    mime_type   TEXT NOT NULL DEFAULT 'text/markdown',
+    content     TEXT NOT NULL,
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS office_approvals (
+    id                 TEXT PRIMARY KEY,
+    run_id             TEXT NOT NULL REFERENCES office_tasks(id) ON DELETE CASCADE,
+    agent_id           TEXT NOT NULL DEFAULT '',
+    action_type        TEXT NOT NULL DEFAULT 'archive_draft',
+    risk_level         TEXT NOT NULL DEFAULT 'medium',
+    status             TEXT NOT NULL DEFAULT 'pending'
+                       CHECK (status IN ('pending', 'approved', 'rejected', 'revision_requested')),
+    checkpoint_payload TEXT NOT NULL DEFAULT '{}',
+    reviewer_note      TEXT NOT NULL DEFAULT '',
+    created_at         TEXT NOT NULL,
+    resolved_at        TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_office_approvals_status_created
+    ON office_approvals (status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS office_usage_ledger (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id      TEXT NOT NULL,
+    agent_id    TEXT NOT NULL DEFAULT '',
+    usage_date  TEXT NOT NULL,
+    tokens_used INTEGER NOT NULL DEFAULT 0,
+    cost_usd    REAL NOT NULL DEFAULT 0.0,
+    created_at  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_office_usage_agent_date
+    ON office_usage_ledger (agent_id, usage_date);
+
+CREATE TABLE IF NOT EXISTS bridge_handoffs (
+    id                  TEXT PRIMARY KEY,
+    run_id              TEXT,
+    agent_slug          TEXT NOT NULL,
+    display_name        TEXT NOT NULL,
+    adapter_type        TEXT NOT NULL CHECK (adapter_type IN ('bridge', 'connector', 'webhook', 'a2a')),
+    handoff_mode        TEXT NOT NULL CHECK (handoff_mode IN ('manual_copy', 'webhook')),
+    status              TEXT NOT NULL CHECK (status IN ('pending', 'sent', 'completed', 'timeout', 'cancelled')),
+    prompt_payload      TEXT NOT NULL,
+    result_payload      TEXT,
+    callback_token_hash TEXT,
+    webhook_url         TEXT,
+    expires_at          TEXT NOT NULL,
+    completed_at        TEXT,
+    created_at          TEXT NOT NULL,
+    updated_at          TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_bridge_handoffs_status
+    ON bridge_handoffs (status, expires_at);
+
 CREATE TABLE IF NOT EXISTS message_rules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL DEFAULT '',
@@ -358,5 +472,47 @@ async def init_db() -> None:
                 )
             else:
                 logger.error("APP_PIN_RAW is invalid (%s); PIN remains unconfigured.", err)
+
+        # Seed default AI Office Command Center starter agents once
+        office_seeded = await get_setting(db, "office_seeded")
+        if not office_seeded:
+            cnt_cur = await db.execute("SELECT COUNT(*) AS cnt FROM office_agents")
+            cnt_row = await cnt_cur.fetchone()
+            await cnt_cur.close()
+            if int(cnt_row["cnt"] or 0) == 0:
+                starter_agents = [
+                    ("agt_director", "총괄 디렉터 (agy-1)", "총괄 디렉터", "gemini", "MCP", "peer://agy-1", 48.0, 72.0),
+                    ("agt_research", "리서치 (agy-2)", "리서치", "gemini", "MCP", "peer://agy-2", 360.0, 72.0),
+                    ("agt_strategy", "전략 기획 (agy-3)", "전략 기획", "gemini", "A2A", "peer://agy-3", 672.0, 72.0),
+                ]
+                for aid, name, role, pkey, ctype, ep, px, py in starter_agents:
+                    await db.execute(
+                        """
+                        INSERT OR IGNORE INTO office_agents
+                            (id, name, role, preset_key, conn_type, endpoint, status, enabled, pos_x, pos_y, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, 'idle', 1, ?, ?, ?)
+                        """,
+                        (aid, name, role, pkey, ctype, ep, px, py, now_iso),
+                    )
+                await db.execute(
+                    "INSERT OR IGNORE INTO office_edges (id, source_id, target_id, label, style) VALUES (?, ?, ?, ?, 'dotted')",
+                    ("edg_dir_res", "agt_director", "agt_research", "리서치 위임"),
+                )
+                await db.execute(
+                    "INSERT OR IGNORE INTO office_edges (id, source_id, target_id, label, style) VALUES (?, ?, ?, ?, 'dotted')",
+                    ("edg_res_str", "agt_research", "agt_strategy", "초안 전달"),
+                )
+            await set_setting(db, "office_seeded", "1")
+
+        # Layout migration: widen cramped starter-node spacing (only if untouched at old defaults)
+        for aid, old_x, new_x in (
+            ("agt_director", 60.0, 48.0),
+            ("agt_research", 310.0, 360.0),
+            ("agt_strategy", 560.0, 672.0),
+        ):
+            await db.execute(
+                "UPDATE office_agents SET pos_x = ? WHERE id = ? AND pos_x = ? AND pos_y = 72.0",
+                (new_x, aid, old_x),
+            )
 
         await db.commit()

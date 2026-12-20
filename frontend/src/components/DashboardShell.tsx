@@ -4,6 +4,7 @@ import {
   FolderOpen,
   Gauge,
   Inbox,
+  LayoutGrid,
   Lock,
   RefreshCw,
   Search,
@@ -24,6 +25,7 @@ import { AgyConsoleView } from "./AgyConsoleView";
 import { ArtifactsView } from "./ArtifactsView";
 import { CommandItem, CommandPalette } from "./CommandPalette";
 import { FeedView } from "./FeedView";
+import { OfficeCommandCenterView } from "./OfficeCommandCenterView";
 import { SettingsSection, SettingsView, SidebarCountMode } from "./SettingsView";
 import { UsageView } from "./UsageView";
 import { FloatingToast, Toast } from "./ui";
@@ -32,11 +34,12 @@ interface DashboardShellProps {
   onLocked: () => void;
 }
 
-type ActiveTab = "feed" | "agy" | "usage" | "artifacts" | "settings";
+type ActiveTab = "feed" | "agy" | "office" | "usage" | "artifacts" | "settings";
 
 const TAB_LABELS: Record<ActiveTab, string> = {
   feed: "알림함",
   agy: "Agy 콘솔",
+  office: "오피스",
   usage: "사용량",
   artifacts: "파일함",
   settings: "설정",
@@ -58,6 +61,7 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
   const [feedSignal, setFeedSignal] = useState(0);
   const [feedResetSignal, setFeedResetSignal] = useState(0);
   const [agySignal, setAgySignal] = useState(0);
+  const [officeSignal, setOfficeSignal] = useState(0);
   const [artifactsSignal, setArtifactsSignal] = useState(0);
   const [settingsSignal, setSettingsSignal] = useState(0);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("general");
@@ -91,6 +95,15 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
 
   useEffect(() => {
     activeTabRef.current = activeTab;
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.get("tab") !== activeTab) {
+        url.searchParams.set("tab", activeTab);
+        window.history.replaceState({}, "", url.pathname + url.search);
+      }
+    } catch {
+      // ignore
+    }
   }, [activeTab]);
 
   // Hide mobile fixed bottom nav when virtual keyboard is open (iOS Safari / Android)
@@ -167,6 +180,13 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
     [showToast]
   );
 
+  const notifyOffice = useCallback(
+    (title: string, subtitle: string, variant: "success" | "error" = "success") => {
+      showToast({ title, subtitle, targetTab: "office", variant });
+    },
+    [showToast]
+  );
+
   const notifyArtifacts = useCallback(
     (title: string, subtitle: string, variant: "success" | "error" = "success") => {
       showToast({ title, subtitle, targetTab: "artifacts", variant });
@@ -236,7 +256,13 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
     if (msgParam && /^\d+$/.test(msgParam)) {
       setActiveTab("feed");
       setInitialMessageId(Number(msgParam));
-    } else if (tabParam === "agy" || tabParam === "usage" || tabParam === "artifacts" || tabParam === "settings") {
+    } else if (
+      tabParam === "agy" ||
+      tabParam === "office" ||
+      tabParam === "usage" ||
+      tabParam === "artifacts" ||
+      tabParam === "settings"
+    ) {
       setActiveTab(tabParam);
       if (tabParam === "settings" && params.get("section") === "security") {
         setSettingsSection("security");
@@ -351,9 +377,68 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
     es.addEventListener("topic.updated", onFeedEvent);
     es.addEventListener("topic.deleted", onFeedEvent);
 
+    const onOfficeEvent = (ev: MessageEvent) => {
+      setOfficeSignal((n) => n + 1);
+      try {
+        const data = JSON.parse(ev.data) as { state?: string; message?: string; agent_id?: string; reason?: string };
+        if (ev.type === "office.killed") {
+          showToast({
+            title: "오피스 긴급 정지(Kill Switch)",
+            subtitle: `실행 중인 작업이 중단되었습니다 (${data.reason ?? "operator"})`,
+            targetTab: "office",
+            variant: "error",
+          });
+        } else if (ev.type === "office.budget_exceeded") {
+          showToast({
+            title: "에이전트 일일 한도 초과",
+            subtitle: `${data.agent_id ?? "agent"} 실행이 가드레일에 의해 차단되었습니다.`,
+            targetTab: "office",
+            variant: "error",
+          });
+        } else if (ev.type === "handoff-ready") {
+          showToast({
+            title: "외부 핸드오프 준비됨",
+            subtitle: `${data.message ?? "결재·핸드오프 함에서 지시서를 확인하세요."}`,
+            targetTab: "office",
+          });
+        } else if (ev.type === "handoff-completed") {
+          showToast({
+            title: "외부 핸드오프 완료",
+            subtitle: "최종 Markdown 보고서가 산출물에 저장되었습니다.",
+            targetTab: "office",
+          });
+        } else if (ev.type === "handoff-timeout") {
+          showToast({
+            title: "외부 핸드오프 시간 만료",
+            subtitle: "수동 결과 등록 또는 재발송이 필요합니다.",
+            targetTab: "office",
+            variant: "error",
+          });
+        } else if (ev.type === "office.input_required" || data.state === "input-required") {
+          showToast({
+            title: "오피스 결재 대기",
+            subtitle: data.message ?? "결재함에서 초안을 확인해 주세요.",
+            targetTab: "office",
+          });
+        }
+      } catch {
+        // Ignore
+      }
+    };
+
     es.addEventListener("agy.job.created", onAgyEvent as EventListener);
     es.addEventListener("agy.job.updated", onAgyEvent as EventListener);
     es.addEventListener("agy.job.deleted", onAgyEvent as EventListener);
+    es.addEventListener("office.updated", onOfficeEvent as EventListener);
+    es.addEventListener("office.task_state", onOfficeEvent as EventListener);
+    es.addEventListener("office.artifact_created", onOfficeEvent as EventListener);
+    es.addEventListener("office.input_required", onOfficeEvent as EventListener);
+    es.addEventListener("office.paused", onOfficeEvent as EventListener);
+    es.addEventListener("office.budget_exceeded", onOfficeEvent as EventListener);
+    es.addEventListener("office.killed", onOfficeEvent as EventListener);
+    es.addEventListener("handoff-ready", onOfficeEvent as EventListener);
+    es.addEventListener("handoff-completed", onOfficeEvent as EventListener);
+    es.addEventListener("handoff-timeout", onOfficeEvent as EventListener);
 
     return () => {
       es.close();
@@ -447,6 +532,7 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
     void loadSummary();
     setFeedSignal((n) => n + 1);
     setAgySignal((n) => n + 1);
+    setOfficeSignal((n) => n + 1);
     setArtifactsSignal((n) => n + 1);
     setSettingsSignal((n) => n + 1);
     refreshTimerRef.current = window.setTimeout(() => {
@@ -504,6 +590,7 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
       void loadSummary();
       setFeedSignal((n) => n + 1);
       setAgySignal((n) => n + 1);
+      setOfficeSignal((n) => n + 1);
       if (!esRef.current || esRef.current.readyState !== EventSource.OPEN) {
         reconnectAttemptRef.current = 0;
         setSseNonce((n) => n + 1);
@@ -557,6 +644,15 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
         keywords: "agy console terminal 명령",
         icon: <Terminal className="h-4 w-4" />,
         run: () => setActiveTab("agy"),
+      },
+      {
+        id: "nav-office",
+        group: "이동",
+        label: "AI 오피스 (Command Center)",
+        hint: "탭",
+        keywords: "office command center 에이전트 결재 작업큐 오피스",
+        icon: <LayoutGrid className="h-4 w-4" />,
+        run: () => setActiveTab("office"),
       },
       {
         id: "nav-usage",
@@ -827,6 +923,23 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
                   {activeAgyJobs}
                 </span>
               )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab("office")}
+              className={`flex items-center gap-2.5 rounded-control px-3 py-2 text-body-sm transition ${
+                activeTab === "office"
+                  ? "bg-slate-900/[0.06] font-semibold text-slate-900"
+                  : "font-medium text-slate-600 hover:bg-slate-100/80 hover:text-slate-900"
+              }`}
+            >
+              <LayoutGrid
+                className={`h-4 w-4 ${
+                  activeTab === "office" ? "text-slate-900" : "text-slate-400"
+                }`}
+              />
+              오피스
             </button>
 
             <button
@@ -1122,6 +1235,12 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
               onNotify={notifyAgy}
             />
           )}
+          {activeTab === "office" && (
+            <OfficeCommandCenterView
+              refreshSignal={officeSignal}
+              onNotify={notifyOffice}
+            />
+          )}
           {activeTab === "usage" && <UsageView refreshSignal={agySignal} />}
           {activeTab === "artifacts" && (
             <ArtifactsView refreshSignal={artifactsSignal} onNotify={notifyArtifacts} />
@@ -1147,7 +1266,7 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
           keyboardOpen ? "hidden" : ""
         }`}
       >
-        <div className="grid h-16 grid-cols-5">
+        <div className="grid h-16 grid-cols-6">
           <button
             type="button"
             onClick={() => handleTabSelect("feed")}
@@ -1189,6 +1308,22 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
               )}
             </span>
             Agy
+          </button>
+          <button
+            type="button"
+            onClick={() => handleTabSelect("office")}
+            className={`flex flex-col items-center justify-center gap-0.5 text-[10px] transition ${
+              activeTab === "office" ? "font-semibold text-slate-900" : "font-medium text-slate-500"
+            }`}
+          >
+            <span
+              className={`flex h-7 w-11 items-center justify-center rounded-full transition ${
+                activeTab === "office" ? "bg-slate-900/[0.08] text-slate-900" : ""
+              }`}
+            >
+              <LayoutGrid className="h-5 w-5" />
+            </span>
+            오피스
           </button>
           <button
             type="button"

@@ -1,10 +1,12 @@
 import {
   ChangeEvent,
   ClipboardEvent,
+  DragEvent,
   FormEvent,
   KeyboardEvent as ReactKeyboardEvent,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -12,6 +14,8 @@ import {
   AlertTriangle,
   Bot,
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   CornerDownRight,
   Cpu,
@@ -27,12 +31,14 @@ import {
   Sparkles,
   Square,
   Trash2,
+  Upload,
   X,
 } from "lucide-react";
 import {
   AgyJob,
   AgyWorker,
   AgyWorkerUsage,
+  AgyWorkerUsageSummary,
   AttachmentItem,
   bulkDeleteAgyJobs,
   cancelAgyJob,
@@ -42,6 +48,7 @@ import {
   getAgyWorkerUsage,
   isAbortError,
   listAgyJobs,
+  listAgyWorkersUsage,
   updateAgyWorker,
   uploadFile,
 } from "../lib/api";
@@ -54,6 +61,12 @@ import {
   ModelFamily,
   parseModelMeta,
 } from "../lib/models";
+import {
+  delegateApi,
+  DelegationResult,
+  DelegationTarget,
+  RecentDelegationItem,
+} from "../lib/delegateApi";
 import { RichBody } from "./RichBody";
 import { FilePreviewModal, PreviewFile } from "./FilePreviewModal";
 import { HostOpsModal } from "./HostOpsModal";
@@ -81,6 +94,31 @@ const DRAFT_STORAGE_KEY = "agy_hub_prompt_draft";
 const PRESET_STORAGE_KEY = "agy_hub_prompt_presets";
 const RECENT_MODELS_KEY = "agy_hub_recent_models";
 const MAX_PRESETS = 12;
+
+const QUICK_TEMPLATES: Array<{ label: string; prompt: string }> = [
+  {
+    label: "피어 쿼터 확인",
+    prompt: "peers MCP의 peer_list(include_usage=true)로 모든 에이전트 온라인 상태와 남은 쿼터를 표로 정리해 줘.",
+  },
+  {
+    label: "병렬 리서치",
+    prompt: "peer_broadcast로 다른 에이전트들에게 아래 주제를 분업 조사시키고 /workspace/research_summary.md 로 통합해 줘:\n",
+  },
+  {
+    label: "요약→파일 저장",
+    prompt: "핵심 내용만 마크다운 표와 요약으로 정리하고 /workspace/summary.md 에 저장해 줘:\n",
+  },
+  {
+    label: "코드 리뷰",
+    prompt: "첨부하거나 지정한 코드의 버그·보안·성능 개선 포인트를 우선순위별로 리뷰해 줘:\n",
+  },
+];
+
+function quotaToneClass(pct: number): string {
+  if (pct >= 50) return "bg-emerald-50 text-emerald-700 ring-emerald-200/70";
+  if (pct >= 20) return "bg-amber-50 text-amber-700 ring-amber-200/70";
+  return "bg-rose-50 text-rose-700 ring-rose-200/70";
+}
 
 function loadRecentModels(): string[] {
   try {
@@ -223,6 +261,13 @@ export function AgyConsoleView({
   const [loading, setLoading] = useState(true);
   const [prompt, setPrompt] = useState<string>(() => loadSavedDraft());
   const [conversationId, setConversationId] = useState("");
+  const [modelOverride, setModelOverride] = useState("");
+  const [usageSummaries, setUsageSummaries] = useState<AgyWorkerUsageSummary[]>([]);
+  const [delegateTargets, setDelegateTargets] = useState<DelegationTarget[]>([]);
+  const [recentDelegations, setRecentDelegations] = useState<RecentDelegationItem[]>([]);
+  const [lastDelegation, setLastDelegation] = useState<DelegationResult | null>(null);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const [collapsedJobIds, setCollapsedJobIds] = useState<Set<number>>(() => new Set());
   const [attachments, setAttachments] = useState<AttachmentItem[]>([]);
   const [uploadingCount, setUploadingCount] = useState(0);
   const uploading = uploadingCount > 0;
@@ -295,6 +340,11 @@ export function AgyConsoleView({
     } catch {
       // Ignore storage quota / private mode restrictions
     }
+    const el = promptInputRef.current;
+    if (el) {
+      el.style.height = "auto";
+      el.style.height = `${Math.min(260, Math.max(88, el.scrollHeight))}px`;
+    }
   }, [prompt]);
 
   useEffect(() => {
@@ -319,10 +369,24 @@ export function AgyConsoleView({
     const seq = ++loadSeqRef.current;
 
     try {
-      const res = await listAgyJobs(40, filterWorker, controller.signal);
+      const [res, usageRes, delTargets, delRecent] = await Promise.all([
+        listAgyJobs(40, filterWorker, controller.signal),
+        listAgyWorkersUsage(controller.signal).catch(() => null),
+        delegateApi.listTargets().catch(() => null),
+        delegateApi.listRecent(6).catch(() => null),
+      ]);
       if (seq !== loadSeqRef.current) return;
       setJobs(Array.isArray(res.items) ? res.items : []);
       setWorkers(Array.isArray(res.workers) ? res.workers : []);
+      if (usageRes && Array.isArray(usageRes.items)) {
+        setUsageSummaries(usageRes.items);
+      }
+      if (Array.isArray(delTargets)) {
+        setDelegateTargets(delTargets);
+      }
+      if (Array.isArray(delRecent)) {
+        setRecentDelegations(delRecent);
+      }
       setNowMs(Date.now());
     } catch (err) {
       if (isAbortError(err) || seq !== loadSeqRef.current) return;
@@ -478,15 +542,45 @@ export function AgyConsoleView({
     }
   };
 
+  const selectedExternalTarget = useMemo(() => {
+    if (!targetWorker.startsWith("ext:")) return null;
+    const extId = targetWorker.slice(4);
+    return delegateTargets.find((t) => t.agent_id === extId) ?? null;
+  }, [targetWorker, delegateTargets]);
+
   const submitPrompt = async () => {
     if (!prompt.trim() || submitting) return;
     setSubmitting(true);
     setError(null);
     try {
+      if (selectedExternalTarget) {
+        const res = await delegateApi.delegate({
+          agent_id: selectedExternalTarget.agent_id,
+          prompt: prompt.trim(),
+          require_approval: true,
+          attachments,
+        });
+        setLastDelegation(res);
+        setPrompt("");
+        try {
+          window.sessionStorage.removeItem(DRAFT_STORAGE_KEY);
+        } catch {
+          // Ignore
+        }
+        setAttachments([]);
+        void loadJobs();
+        onNotify(
+          `${selectedExternalTarget.name}에 위임 완료`,
+          `${res.mode_label} · ${res.id}`
+        );
+        return;
+      }
+
       const created = await createAgyJob({
         prompt: prompt.trim(),
         target_worker: targetWorker,
         conversation_id: conversationId.trim(),
+        model: modelOverride.trim() || undefined,
         attachments,
       });
       setPrompt("");
@@ -718,6 +812,86 @@ export function AgyConsoleView({
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
+  const handleLoadPromptToComposer = (job: AgyJob) => {
+    setPrompt(job.prompt);
+    if (job.target_worker && job.target_worker !== "any") {
+      setTargetWorker(job.target_worker);
+    }
+    if (job.model) {
+      setModelOverride(job.model);
+    }
+    window.setTimeout(() => {
+      promptInputRef.current?.focus();
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }, 30);
+    onNotify("명령 불러옴", `#${job.id} 프롬프트를 입력창에 채웠습니다.`);
+  };
+
+  const toggleCollapseJob = (jobId: number) => {
+    setCollapsedJobIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(jobId)) next.delete(jobId);
+      else next.add(jobId);
+      return next;
+    });
+  };
+
+  const handleComposerDragOver = (e: DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer?.types?.includes("Files")) return;
+    e.preventDefault();
+    if (!isDraggingFiles) setIsDraggingFiles(true);
+  };
+
+  const handleComposerDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+    setIsDraggingFiles(false);
+  };
+
+  const handleComposerDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDraggingFiles(false);
+    const files = Array.from(e.dataTransfer?.files ?? []);
+    for (const file of files) {
+      void uploadAndAttach(file);
+    }
+  };
+
+  const usageByWorker = useMemo(() => {
+    const map = new Map<string, { gemini5h?: number; claude5h?: number }>();
+    for (const u of usageSummaries) {
+      const g5 = u.buckets.find((b) => b.group === "Gemini" && b.window === "5시간");
+      const c5 = u.buckets.find((b) => b.group === "Claude·GPT" && b.window === "5시간");
+      map.set(u.worker_id, {
+        gemini5h: g5 ? Math.round(g5.remaining_pct) : undefined,
+        claude5h: c5 ? Math.round(c5.remaining_pct) : undefined,
+      });
+    }
+    return map;
+  }, [usageSummaries]);
+
+  const latestContinuableJob = useMemo(() => {
+    return (
+      jobs.find(
+        (j) =>
+          Boolean(j.conversation_id) &&
+          (targetWorker === "any" || j.target_worker === targetWorker)
+      ) ?? null
+    );
+  }, [jobs, targetWorker]);
+
+  const quickModelOptions = useMemo(() => {
+    const targetObj =
+      targetWorker === "any"
+        ? null
+        : workers.find((w) => w.worker_id === targetWorker) ?? null;
+    const pool = [
+      ...(targetObj?.available_models ?? []),
+      ...recentModels,
+      ...DEFAULT_MODEL_SLUGS,
+    ];
+    return Array.from(new Set(pool.map((m) => m.trim()).filter(Boolean))).slice(0, 20);
+  }, [targetWorker, workers, recentModels]);
+
   const onlineCount = workers.filter((w) => isWorkerOnline(w.last_seen_at, nowMs)).length;
   const workerNameMap = new Map(workers.map((w) => [w.worker_id, w.display_name]));
   const failedOrCancelledCount = jobs.filter(
@@ -775,12 +949,13 @@ export function AgyConsoleView({
     targetWorker === "any"
       ? null
       : selectableTargets.find((w) => w.id === targetWorker) ?? null;
-  const isSelectedTargetOffline =
-    targetWorker === "any"
-      ? onlineCount === 0
-      : selectedWorkerObj
-      ? !selectedWorkerObj.online
-      : onlineCount === 0;
+  const isSelectedTargetOffline = selectedExternalTarget
+    ? false
+    : targetWorker === "any"
+    ? onlineCount === 0
+    : selectedWorkerObj
+    ? !selectedWorkerObj.online
+    : onlineCount === 0;
 
   const hasJobFilter = filterWorker !== "all" || statusFilter !== "all";
 
@@ -838,7 +1013,19 @@ export function AgyConsoleView({
       {/* 2-Column Layout: Mobile/Tablet uses compact inline worker pills; Desktop xl+ shows Right 4-col panel */}
       <div className="grid items-start gap-4 md:gap-6 xl:grid-cols-12">
         <div className="min-w-0 space-y-4 md:space-y-6 xl:col-span-8">
-          {/* Command Composer Card */}
+          {/* Command Composer Card (with file drag-and-drop) */}
+          <div
+            onDragOver={handleComposerDragOver}
+            onDragLeave={handleComposerDragLeave}
+            onDrop={handleComposerDrop}
+            className="relative"
+          >
+          {isDraggingFiles && (
+            <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-1.5 rounded-card border-2 border-dashed border-sky-500 bg-sky-50/90 text-sky-800 backdrop-blur-[1px]">
+              <Upload className="h-6 w-6 text-sky-600" />
+              <span className="text-sm font-semibold">여기에 파일을 놓아 첨부하세요</span>
+            </div>
+          )}
           <Card padded className="transition focus-within:border-slate-300 focus-within:shadow-card-hover">
             <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
               <div className="flex min-w-0 items-center gap-2">
@@ -846,7 +1033,9 @@ export function AgyConsoleView({
                   <Sparkles className="h-3.5 w-3.5" />
                 </span>
                 <span className="ui-section-title truncate">
-                  {targetWorker === "any"
+                  {selectedExternalTarget
+                    ? `${selectedExternalTarget.name}에게 위임 (${selectedExternalTarget.mode_label})`
+                    : targetWorker === "any"
                     ? "자동 (빈 Agy)에게 명령"
                     : `${workerNameMap.get(targetWorker) ?? targetWorker}에게 명령`}
                 </span>
@@ -912,6 +1101,18 @@ export function AgyConsoleView({
                         }`}
                       />
                       {w.label}
+                      {usageByWorker.get(w.id)?.gemini5h !== undefined && (
+                        <span
+                          title={`Gemini 5시간 잔여 ${usageByWorker.get(w.id)?.gemini5h}%`}
+                          className={`rounded px-1 py-0.5 font-mono text-[10px] font-semibold leading-none tabular-nums ${
+                            selected
+                              ? "bg-white/15 text-white/95"
+                              : quotaToneClass(usageByWorker.get(w.id)?.gemini5h ?? 100)
+                          }`}
+                        >
+                          G {usageByWorker.get(w.id)?.gemini5h}%
+                        </span>
+                      )}
                       {w.model && (
                         <span
                           title={formatModelDisplay(w.model)}
@@ -975,9 +1176,73 @@ export function AgyConsoleView({
                   </span>
                 );
               })}
+              {delegateTargets.map((ext) => {
+                const extKey = `ext:${ext.agent_id}`;
+                const selected = targetWorker === extKey;
+                return (
+                  <button
+                    key={extKey}
+                    type="button"
+                    onClick={() => setTargetWorker(extKey)}
+                    className={`inline-flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-3 text-xs font-medium transition ${
+                      selected
+                        ? "bg-teal-700 text-white shadow-sm"
+                        : "border border-teal-200/90 bg-teal-50/70 text-teal-900 hover:bg-teal-100/70"
+                    }`}
+                  >
+                    <Bot className="h-3.5 w-3.5" />
+                    {ext.name}
+                    <span
+                      className={`rounded px-1.5 py-0.5 text-[10px] font-medium leading-none ${
+                        selected ? "bg-white/20 text-white" : "bg-white/90 text-teal-700"
+                      }`}
+                    >
+                      {ext.conn_type}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
 
-            {conversationId && (
+            {lastDelegation && (
+              <div className="mb-3 space-y-2 rounded-control border border-teal-200 bg-teal-50/80 px-3 py-2.5 text-xs text-teal-900">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold">
+                    위임됨: {lastDelegation.agent_name} ({lastDelegation.mode_label}) ·{" "}
+                    <span className="font-mono">{lastDelegation.id}</span>
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {lastDelegation.prompt_payload && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard.writeText(lastDelegation.prompt_payload || "");
+                          onNotify("지시서 복사됨", "외부 앱에 붙여넣고 결과를 결재·핸드오프 함에 등록하세요.");
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg bg-white px-2 py-1 text-[11px] font-semibold text-teal-800 ring-1 ring-teal-200 hover:bg-teal-100/60"
+                      >
+                        <Copy className="h-3 w-3" /> 지시서 복사
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setLastDelegation(null)}
+                      className="rounded p-0.5 text-teal-700 hover:bg-teal-100"
+                      aria-label="닫기"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+                {lastDelegation.kind === "handoff" && (
+                  <p className="text-[11px] text-teal-800">
+                    외부 에이전트 실행 결과를 <b>오피스 › 결재·핸드오프</b>에 등록하면 최종 보고서로 자동 저장됩니다.
+                  </p>
+                )}
+              </div>
+            )}
+
+            {conversationId ? (
               <div className="mb-3 flex items-center justify-between rounded-control border border-violet-200 bg-violet-50/70 px-3 py-2 text-xs text-violet-800">
                 <span className="flex items-center gap-1.5 truncate font-mono">
                   <CornerDownRight className="h-3.5 w-3.5 shrink-0" />
@@ -992,45 +1257,70 @@ export function AgyConsoleView({
                   <X className="h-3.5 w-3.5" />
                 </button>
               </div>
+            ) : (
+              latestContinuableJob && (
+                <div className="mb-2.5 flex items-center justify-between gap-2 rounded-control border border-slate-200/80 bg-slate-50/70 px-3 py-1.5 text-xs text-slate-600">
+                  <span className="truncate">
+                    최근 대화: <span className="font-medium text-slate-800">{latestContinuableJob.prompt.split("\n")[0].slice(0, 42)}</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleContinue(latestContinuableJob)}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-white px-2 py-1 text-[11px] font-semibold text-violet-700 ring-1 ring-violet-200/80 transition hover:bg-violet-50"
+                  >
+                    <CornerDownRight className="h-3 w-3" /> 이어하기
+                  </button>
+                </div>
+              )
             )}
 
             <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3">
-              {(presets.length > 0 || prompt.trim()) && (
-                <div className="no-scrollbar -mx-1 flex items-center gap-1.5 overflow-x-auto px-1 pb-0.5">
-                  {presets.map((p, idx) => (
-                    <span
-                      key={`${idx}-${p.slice(0, 12)}`}
-                      className="inline-flex shrink-0 items-center rounded-full border border-violet-200/80 bg-violet-50/70 text-xs text-violet-800"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => handleApplyPreset(p)}
-                        title={p}
-                        className="max-w-[200px] truncate py-1.5 pl-3 pr-1.5 font-medium transition hover:text-violet-950"
-                      >
-                        {p.split("\n")[0]}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => persistPresets(presets.filter((_, i) => i !== idx))}
-                        aria-label="프리셋 삭제"
-                        className="mr-1 flex h-6 w-6 items-center justify-center rounded-full text-violet-500 transition hover:bg-violet-100 hover:text-violet-900"
-                      >
-                        <X className="h-3 w-3" />
-                      </button>
-                    </span>
-                  ))}
-                  {prompt.trim() && (
+              <div className="no-scrollbar -mx-1 flex items-center gap-1.5 overflow-x-auto px-1 pb-0.5">
+                {QUICK_TEMPLATES.map((tpl) => (
+                  <button
+                    key={tpl.label}
+                    type="button"
+                    onClick={() => handleApplyPreset(tpl.prompt)}
+                    title={tpl.prompt}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-full border border-slate-200/90 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 transition hover:border-slate-300 hover:bg-white hover:text-slate-900"
+                  >
+                    <Sparkles className="h-3 w-3 text-violet-500" />
+                    {tpl.label}
+                  </button>
+                ))}
+                {presets.map((p, idx) => (
+                  <span
+                    key={`${idx}-${p.slice(0, 12)}`}
+                    className="inline-flex shrink-0 items-center rounded-full border border-violet-200/80 bg-violet-50/70 text-xs text-violet-800"
+                  >
                     <button
                       type="button"
-                      onClick={handleSavePreset}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-full border border-dashed border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-600 transition hover:border-slate-400 hover:bg-slate-50"
+                      onClick={() => handleApplyPreset(p)}
+                      title={p}
+                      className="max-w-[200px] truncate py-1 pl-3 pr-1.5 font-medium transition hover:text-violet-950"
                     >
-                      <Plus className="h-3 w-3" /> 프리셋으로 저장
+                      {p.split("\n")[0]}
                     </button>
-                  )}
-                </div>
-              )}
+                    <button
+                      type="button"
+                      onClick={() => persistPresets(presets.filter((_, i) => i !== idx))}
+                      aria-label="프리셋 삭제"
+                      className="mr-1 flex h-5 w-5 items-center justify-center rounded-full text-violet-500 transition hover:bg-violet-100 hover:text-violet-900"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </span>
+                ))}
+                {prompt.trim() && (
+                  <button
+                    type="button"
+                    onClick={handleSavePreset}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-full border border-dashed border-slate-300 px-3 py-1 text-xs font-medium text-slate-600 transition hover:border-slate-400 hover:bg-slate-50"
+                  >
+                    <Plus className="h-3 w-3" /> 프리셋 저장
+                  </button>
+                )}
+              </div>
               <textarea
                 ref={promptInputRef}
                 rows={3}
@@ -1083,17 +1373,33 @@ export function AgyConsoleView({
                 />
               )}
 
-              <div className="flex items-center justify-between gap-2">
-                <label className="inline-flex h-10 shrink-0 cursor-pointer items-center gap-1.5 rounded-control border border-slate-200/90 bg-surface px-3 text-xs font-medium text-slate-700 shadow-sm transition hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900 sm:h-9">
-                  <Paperclip className="h-3.5 w-3.5 text-slate-500" />
-                  {uploading ? "업로드 중..." : "첨부"}
-                  <input
-                    type="file"
-                    onChange={(e) => void handleUpload(e)}
-                    disabled={uploading}
-                    className="hidden"
-                  />
-                </label>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="inline-flex h-10 shrink-0 cursor-pointer items-center gap-1.5 rounded-control border border-slate-200/90 bg-surface px-3 text-xs font-medium text-slate-700 shadow-sm transition hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900 sm:h-9">
+                    <Paperclip className="h-3.5 w-3.5 text-slate-500" />
+                    {uploading ? "업로드 중..." : "첨부"}
+                    <input
+                      type="file"
+                      onChange={(e) => void handleUpload(e)}
+                      disabled={uploading}
+                      className="hidden"
+                    />
+                  </label>
+                  <select
+                    value={modelOverride}
+                    onChange={(e) => setModelOverride(e.target.value)}
+                    aria-label="이번 명령 모델 선택"
+                    title="이번 명령에만 적용할 모델 선택 (기본은 워커 설정 모델)"
+                    className="h-10 max-w-[180px] rounded-control border border-slate-200/90 bg-surface px-2.5 text-xs font-medium text-slate-700 shadow-sm transition hover:border-slate-300 focus:border-slate-400 focus:outline-none sm:h-9"
+                  >
+                    <option value="">모델: 워커 기본</option>
+                    {quickModelOptions.map((m) => (
+                      <option key={m} value={m}>
+                        {formatModelCompact(m)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
 
                 <div className="flex flex-1 items-center justify-end gap-2.5 sm:flex-initial">
                   <span className="hidden font-mono text-caption text-slate-400 sm:inline">
@@ -1110,6 +1416,8 @@ export function AgyConsoleView({
                     {!submitting && <Send className="h-3.5 w-3.5" />}
                     {submitting
                       ? "전송 중..."
+                      : selectedExternalTarget
+                      ? `${selectedExternalTarget.name} 위임`
                       : targetWorker === "any"
                       ? "실행 (자동)"
                       : `${workerNameMap.get(targetWorker) ?? targetWorker} 전송`}
@@ -1118,6 +1426,7 @@ export function AgyConsoleView({
               </div>
             </form>
           </Card>
+          </div>
 
           {/* Filter Strip + Job History */}
           <div className="space-y-3">
@@ -1280,6 +1589,15 @@ export function AgyConsoleView({
                           </div>
 
                           <div className="flex shrink-0 items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => handleLoadPromptToComposer(job)}
+                              title="입력창으로 불러와 수정 재전송"
+                              aria-label={`#${job.id} 프롬프트 불러오기`}
+                              className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 bg-surface text-slate-600 transition hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900"
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                            </button>
                             {(job.status === "failed" || job.status === "cancelled") && (
                               <button
                                 type="button"
@@ -1367,19 +1685,47 @@ export function AgyConsoleView({
                           <p className="text-caption font-semibold uppercase tracking-wider text-slate-400">
                             응답
                           </p>
+                          <div className="flex items-center gap-1.5">
+                            {job.output_markdown.length > 600 && (
+                              <button
+                                type="button"
+                                onClick={() => toggleCollapseJob(job.id)}
+                                className="inline-flex h-7 items-center gap-1 rounded-lg border border-slate-200 bg-surface px-2 text-2xs font-medium text-slate-600 transition hover:border-slate-300 hover:bg-slate-50"
+                              >
+                                {collapsedJobIds.has(job.id) ? (
+                                  <>
+                                    <ChevronDown className="h-3 w-3" /> 펼치기
+                                  </>
+                                ) : (
+                                  <>
+                                    <ChevronUp className="h-3 w-3" /> 접기
+                                  </>
+                                )}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyOutput(job)}
+                              className="inline-flex h-7 items-center gap-1 rounded-lg border border-slate-200 bg-surface px-2 text-2xs font-medium text-slate-600 transition hover:border-slate-300 hover:bg-slate-50"
+                            >
+                              {copiedJobId === job.id ? (
+                                <Check className="h-3 w-3 text-emerald-600" />
+                              ) : (
+                                <Copy className="h-3 w-3" />
+                              )}
+                              {copiedJobId === job.id ? "복사됨" : "응답 복사"}
+                            </button>
+                          </div>
+                        </div>
+                        {collapsedJobIds.has(job.id) ? (
                           <button
                             type="button"
-                            onClick={() => void handleCopyOutput(job)}
-                            className="inline-flex h-7 items-center gap-1 rounded-lg border border-slate-200 bg-surface px-2 text-2xs font-medium text-slate-600 transition hover:border-slate-300 hover:bg-slate-50"
+                            onClick={() => toggleCollapseJob(job.id)}
+                            className="w-full rounded-control border border-dashed border-slate-200 bg-slate-50/70 px-3 py-2 text-left text-xs text-slate-500 hover:border-slate-300 hover:text-slate-800"
                           >
-                            {copiedJobId === job.id ? (
-                              <Check className="h-3 w-3 text-emerald-600" />
-                            ) : (
-                              <Copy className="h-3 w-3" />
-                            )}
-                            {copiedJobId === job.id ? "복사됨" : "응답 복사"}
+                            {job.output_markdown.slice(0, 140).replace(/\s+/g, " ")}... (클릭하여 펼치기)
                           </button>
-                        </div>
+                        ) : (
                         <RichBody
                           body={job.output_markdown}
                           format="markdown"
@@ -1398,6 +1744,7 @@ export function AgyConsoleView({
                             }
                           }}
                         />
+                        )}
                       </div>
                     )}
 
@@ -1553,6 +1900,31 @@ export function AgyConsoleView({
                       <p className="truncate text-2xs text-slate-500" title={w.model || w.sub}>
                         {w.model ? formatModelDisplay(w.model) : w.sub}
                       </p>
+                      {(usageByWorker.get(w.id)?.gemini5h !== undefined ||
+                        usageByWorker.get(w.id)?.claude5h !== undefined) && (
+                        <div className="mt-1 flex flex-wrap items-center gap-1">
+                          {usageByWorker.get(w.id)?.gemini5h !== undefined && (
+                            <span
+                              title="Gemini 5시간 잔여 쿼터"
+                              className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums ring-1 ${quotaToneClass(
+                                usageByWorker.get(w.id)?.gemini5h ?? 100
+                              )}`}
+                            >
+                              G {usageByWorker.get(w.id)?.gemini5h}%
+                            </span>
+                          )}
+                          {usageByWorker.get(w.id)?.claude5h !== undefined && (
+                            <span
+                              title="Claude·GPT 5시간 잔여 쿼터"
+                              className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums ring-1 ${quotaToneClass(
+                                usageByWorker.get(w.id)?.claude5h ?? 100
+                              )}`}
+                            >
+                              C {usageByWorker.get(w.id)?.claude5h}%
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
                   </button>
 
@@ -1609,6 +1981,70 @@ export function AgyConsoleView({
               );
             })}
           </div>
+
+          {delegateTargets.length > 0 && (
+            <>
+              <div className="border-t border-slate-200/80 px-4 py-2.5">
+                <p className="text-xs font-semibold text-slate-900">연결된 외부 에이전트 (위임)</p>
+                <p className="text-2xs text-slate-500">오피스에 배치된 에이전트에 직접 일 시키기</p>
+              </div>
+              <div className="divide-y divide-slate-100">
+                {delegateTargets.map((ext) => {
+                  const extKey = `ext:${ext.agent_id}`;
+                  const selected = targetWorker === extKey;
+                  return (
+                    <button
+                      key={extKey}
+                      type="button"
+                      onClick={() => setTargetWorker(extKey)}
+                      className={`flex w-full items-center justify-between gap-2 border-l-[3px] px-3.5 py-2.5 text-left transition ${
+                        selected
+                          ? "border-l-teal-600 bg-teal-50/70"
+                          : "border-l-transparent hover:bg-slate-50/80"
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <p className="truncate text-xs font-semibold text-slate-900">{ext.name}</p>
+                        <p className="truncate text-2xs text-slate-500">
+                          {ext.role} · {ext.mode_label}
+                        </p>
+                      </div>
+                      <span
+                        className={`shrink-0 rounded-badge px-2 py-0.5 text-2xs font-medium ring-1 ${
+                          selected
+                            ? "bg-teal-700 text-white ring-teal-700"
+                            : "bg-teal-50 text-teal-700 ring-teal-200/80"
+                        }`}
+                      >
+                        {ext.conn_type}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          )}
+
+          {recentDelegations.length > 0 && (
+            <div className="border-t border-slate-200/80 px-4 py-3">
+              <p className="mb-2 text-2xs font-semibold uppercase tracking-wider text-slate-400">
+                최근 외부 위임 ({recentDelegations.length})
+              </p>
+              <div className="space-y-1.5">
+                {recentDelegations.slice(0, 4).map((item) => (
+                  <div
+                    key={`${item.kind}-${item.id}`}
+                    className="flex items-center justify-between gap-2 rounded-lg bg-slate-50 px-2.5 py-1.5 text-2xs"
+                  >
+                    <span className="truncate font-medium text-slate-700" title={item.title}>
+                      {item.agent_name} · {item.title}
+                    </span>
+                    <span className="shrink-0 font-mono text-[10px] text-slate-500">{item.state}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </Card>
       </div>
 
