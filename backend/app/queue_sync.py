@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 import json
 import logging
@@ -208,7 +209,123 @@ async def mark_linked_work_order_completed(
     await _log_event(order_id, "completed", actor, {"synced_from": source_type, "source_id": source_id})
     updated_row = await queue_db.fetch_one("SELECT * FROM work_orders WHERE id = ?", (order_id,))
     if updated_row:
-        _sync_order_file(_row_to_order(updated_row))
+        updated_order = _row_to_order(updated_row)
+        _sync_order_file(updated_order)
+        from app.routers.work_orders import _queue_root, _unlock_dependent_orders
+
+        output_ref = updated_order.get("output_file_path") or str(_queue_root() / "done" / f"{order_id}.md")
+        await _unlock_dependent_orders(order_id, output_ref, upstream_output=result_markdown.strip())
+
+
+_ROLE_TAG_HINTS: dict[str, list[str]] = {
+    "research": ["리서치", "데이터", "research", "agy-2", "총괄"],
+    "writer": ["전략", "카피", "작성", "writer", "agy-3", "총괄"],
+    "code": ["개발", "프론트엔드", "백엔드", "code", "agy-2"],
+    "ops": ["qa", "테스트", "운영", "ops", "agy-3"],
+    "synthesize": ["총괄", "director", "전략", "agy-1"],
+}
+
+
+async def dispatch_work_order_to_office(
+    order: dict[str, Any],
+    *,
+    upstream_output: str = "",
+) -> str | None:
+    """Launch an internal `office_task` linked to a queue-db `work_order` so DAG template steps execute automatically."""
+    from app.guardrails import guardrails
+    from app.routers.office import _add_task_event, _row_to_agent, _run_office_task
+
+    if guardrails.kill_switch_on:
+        return None
+
+    order_id = str(order["id"])
+    # Avoid duplicate dispatch if already linked to an office_task
+    existing = await queue_db.fetch_one(
+        "SELECT id FROM channel_deliveries WHERE order_id = ? AND channel_type = 'office_task' LIMIT 1",
+        (order_id,),
+    )
+    if existing:
+        return None
+
+    async with get_db() as db:
+        cur = await db.execute("SELECT * FROM office_agents WHERE enabled = 1 ORDER BY created_at ASC")
+        ag_rows = await cur.fetchall()
+        await cur.close()
+
+    agents = [_row_to_agent(r) for r in ag_rows]
+    if not agents:
+        return None
+
+    # Prefer internal agents for oauth_free DAG steps
+    role_tag = str(order.get("role_tag") or "general").strip().lower()
+    hints = _ROLE_TAG_HINTS.get(role_tag, [role_tag, "총괄", "agy-1"])
+    candidates = [a for a in agents if not is_external_queue_agent(a)[0]] or agents
+
+    best = candidates[0]
+    best_score = -1
+    for ag in candidates:
+        hay = f"{ag['id']} {ag['name']} {ag['role']} {ag['preset_key']} {ag['endpoint']}".lower()
+        score = 0
+        for idx, h in enumerate(hints):
+            if h.lower() in hay:
+                score += (len(hints) - idx) * 10
+        if score > best_score:
+            best_score = score
+            best = ag
+
+    full_prompt = str(order.get("prompt") or "").strip()
+    if upstream_output.strip():
+        full_prompt = (
+            f"[선행 단계 결과물]\n{upstream_output.strip()[:6000]}\n\n"
+            f"---\n[현재 단계 지시]\n{full_prompt}"
+        )
+
+    tid = f"tsk_{uuid.uuid4().hex[:8]}"
+    now_iso = settings.now_iso()
+    async with get_db() as db:
+        await db.execute(
+            """
+            INSERT INTO office_tasks
+                (id, title, prompt, agent_id, state, progress, require_approval, created_at, updated_at)
+            VALUES (?, ?, ?, ?, 'submitted', 10, ?, ?, ?)
+            """,
+            (
+                tid,
+                str(order.get("title") or "DAG 작업")[:120],
+                full_prompt,
+                best["id"],
+                1 if order.get("require_approval") else 0,
+                now_iso,
+                now_iso,
+            ),
+        )
+        await _add_task_event(db, tid, "submitted", f"DAG 작업지시서({order_id}) 자동 실행 → {best['name']}")
+        await db.commit()
+
+    await queue_db.execute(
+        """
+        INSERT INTO channel_deliveries(
+            id, order_id, channel_type, external_ref, callback_token_hash,
+            direction, delivery_status, raw_payload, expires_at, created_at
+        ) VALUES (?, ?, 'office_task', ?, NULL, 'outbound', 'sent', ?, NULL, ?)
+        """,
+        (
+            f"del_{uuid.uuid4().hex[:10]}",
+            order_id,
+            tid,
+            json.dumps({"agent_id": best["id"], "agent_name": best["name"]}, ensure_ascii=False),
+            now_iso,
+        ),
+    )
+    await queue_db.execute(
+        "UPDATE work_orders SET status = 'working', claimed_by = ?, updated_at = ? WHERE id = ? AND status = 'pending'",
+        (best["id"], now_iso, order_id),
+    )
+
+    bg = asyncio.create_task(_run_office_task(tid))
+    guardrails.register_task(bg)
+    await broker.publish("office.task_state", {"task_id": tid, "agent_id": best["id"], "state": "submitted", "progress": 10})
+    return tid
 
 
 async def cancel_linked_work_order(source_type: str, source_id: str, reason: str = "cancelled") -> None:

@@ -26,7 +26,6 @@ function resolveBrand(presetKey = "", connType = "", endpoint = "", name = ""): 
   const ep = endpoint.trim().toLowerCase();
   const nm = name.trim().toLowerCase();
 
-  if (key === "email_bridge" || connType === "이메일브릿지" || ep.startsWith("mailto:")) return "email_bridge";
   if (key === "pickle" || nm.includes("피클")) return "pickle";
   if (key === "adot_all" || key === "adotall" || nm.includes("에이닷")) return "adot_all";
   if (key === "eum_cube" || key === "eumcube" || nm.includes("이음큐브")) return "eum_cube";
@@ -34,6 +33,7 @@ function resolveBrand(presetKey = "", connType = "", endpoint = "", name = ""): 
   if (key === "bird" || nm.includes("버드") || nm.includes("네이버")) return "bird";
   if (key === "muse" || nm.includes("뮤즈") || nm.includes("meta")) return "muse";
   if (key === "manus" || nm.includes("마누스")) return "manus";
+  if (key === "email_bridge" || connType === "이메일브릿지" || ep.startsWith("mailto:")) return "email_bridge";
   if (key === "gemini" || ep.startsWith("peer://") || nm.includes("agy-") || nm.includes("gemini")) return "gemini";
   return "custom";
 }

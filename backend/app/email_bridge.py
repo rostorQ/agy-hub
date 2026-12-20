@@ -25,6 +25,150 @@ INBOX_TASK_RE = re.compile(r"작업명\s*[:：]\s*(.+)")
 INBOX_TARGET_RE = re.compile(r"워크\s*대상\s*[:：]\s*@?([a-zA-Z0-9가-힣_-]+)")
 
 
+EMAIL_CFG_SETTING_KEY = "email_bridge_config_json"
+
+
+def _apply_email_cfg_to_settings(cfg: dict[str, Any]) -> None:
+    if "enabled" in cfg:
+        settings.email_bridge_enabled = bool(cfg["enabled"])
+    if "imap_host" in cfg:
+        settings.email_bridge_imap_host = str(cfg["imap_host"] or "").strip()
+    if "imap_port" in cfg:
+        try:
+            settings.email_bridge_imap_port = int(cfg["imap_port"] or 993)
+        except Exception:
+            settings.email_bridge_imap_port = 993
+    if "smtp_host" in cfg:
+        settings.email_bridge_smtp_host = str(cfg["smtp_host"] or "").strip()
+    if "smtp_port" in cfg:
+        try:
+            settings.email_bridge_smtp_port = int(cfg["smtp_port"] or 465)
+        except Exception:
+            settings.email_bridge_smtp_port = 465
+    if "send_on_dispatch" in cfg:
+        settings.email_bridge_send_on_dispatch = bool(cfg["send_on_dispatch"])
+    if "user" in cfg:
+        settings.email_bridge_user = str(cfg["user"] or "").strip()
+    if cfg.get("password"):
+        settings.email_bridge_password = str(cfg["password"]).strip()
+    if "drafts_folder" in cfg:
+        settings.email_bridge_drafts_folder = str(cfg["drafts_folder"] or "").strip()
+    if "inbox_folder" in cfg:
+        settings.email_bridge_inbox_folder = str(cfg["inbox_folder"] or "INBOX").strip() or "INBOX"
+
+
+async def load_email_bridge_config() -> dict[str, Any]:
+    """Load persisted Email Bridge settings from app_settings and apply onto runtime settings."""
+    from app.db import get_db, get_setting
+
+    try:
+        async with get_db() as db:
+            raw = await get_setting(db, EMAIL_CFG_SETTING_KEY)
+        if raw:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                _apply_email_cfg_to_settings(data)
+    except Exception as exc:
+        logger.debug("Failed to load email_bridge config from DB: %s", exc)
+    return get_public_email_bridge_config()
+
+
+def get_public_email_bridge_config() -> dict[str, Any]:
+    """Return Email Bridge config without exposing plaintext password."""
+    return {
+        "enabled": bool(settings.email_bridge_enabled),
+        "configured": is_email_bridge_configured(),
+        "imap_host": settings.email_bridge_imap_host or "",
+        "imap_port": int(settings.email_bridge_imap_port or 993),
+        "smtp_host": settings.email_bridge_smtp_host or "",
+        "resolved_smtp_host": resolve_smtp_host(),
+        "smtp_port": int(settings.email_bridge_smtp_port or 465),
+        "send_on_dispatch": bool(settings.email_bridge_send_on_dispatch),
+        "imap_user": settings.email_bridge_user or "",
+        "has_password": bool((settings.email_bridge_password or "").strip()),
+        "drafts_folder": settings.email_bridge_drafts_folder or "",
+        "inbox_folder": settings.email_bridge_inbox_folder or "INBOX",
+    }
+
+
+async def save_email_bridge_config(patch: dict[str, Any]) -> dict[str, Any]:
+    """Persist Email Bridge settings in app_settings and apply immediately (no restart needed)."""
+    from app.db import get_db, get_setting, set_setting
+
+    existing: dict[str, Any] = {}
+    async with get_db() as db:
+        raw = await get_setting(db, EMAIL_CFG_SETTING_KEY)
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    existing = parsed
+            except Exception:
+                existing = {}
+
+        merged = {**existing}
+        for key in (
+            "enabled",
+            "imap_host",
+            "imap_port",
+            "smtp_host",
+            "smtp_port",
+            "send_on_dispatch",
+            "user",
+            "drafts_folder",
+            "inbox_folder",
+        ):
+            if key in patch and patch[key] is not None:
+                merged[key] = patch[key]
+
+        # Only update password if non-empty (or explicitly cleared via clear_password=True)
+        if patch.get("clear_password"):
+            merged["password"] = ""
+            settings.email_bridge_password = ""
+        elif str(patch.get("password") or "").strip():
+            merged["password"] = str(patch["password"]).strip()
+
+        await set_setting(db, EMAIL_CFG_SETTING_KEY, json.dumps(merged, ensure_ascii=False))
+        await db.commit()
+
+    _apply_email_cfg_to_settings(merged)
+    return get_public_email_bridge_config()
+
+
+def _test_imap_blocking() -> dict[str, Any]:
+    imap = _imap_connect()
+    try:
+        drafts_folder = _resolve_drafts_folder(imap)
+        drafts_count, drafts_uidnext = _get_drafts_status(imap, drafts_folder)
+        return {
+            "ok": True,
+            "drafts_folder": drafts_folder,
+            "drafts_count": drafts_count,
+            "drafts_uidnext": drafts_uidnext,
+            "smtp_host": resolve_smtp_host(),
+        }
+    finally:
+        try:
+            imap.logout()
+        except Exception:
+            pass
+
+
+async def test_email_bridge_connection() -> dict[str, Any]:
+    """Test IMAP login and Drafts folder auto-detection using current runtime settings."""
+    if not (
+        settings.email_bridge_imap_host.strip()
+        and settings.email_bridge_user.strip()
+        and settings.email_bridge_password.strip()
+    ):
+        return {"ok": False, "error": "IMAP 호스트, 이메일 계정, 앱 비밀번호를 먼저 입력해 주세요."}
+    try:
+        res = await asyncio.to_thread(_test_imap_blocking)
+        return res
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
 def is_email_bridge_configured() -> bool:
     return bool(
         settings.email_bridge_enabled

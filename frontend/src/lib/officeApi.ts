@@ -129,6 +129,7 @@ export interface OfficeGuardrailsStatus {
 export const officeApi = {
   getAgents: () => officeFetch<OfficeAgent[]>("/agents"),
   createAgent: (body: {
+    id?: string;
     name: string;
     role: string;
     preset_key?: string;
@@ -139,7 +140,9 @@ export const officeApi = {
   }) => officeFetch<OfficeAgent>("/agents", { method: "POST", body: JSON.stringify(body) }),
   patchAgent: (
     id: string,
-    body: Partial<Pick<OfficeAgent, "name" | "role" | "conn_type" | "endpoint" | "enabled" | "pos_x" | "pos_y" | "status">>
+    body: Partial<Pick<OfficeAgent, "name" | "role" | "conn_type" | "endpoint" | "enabled" | "pos_x" | "pos_y" | "status">> & {
+      new_id?: string;
+    }
   ) => officeFetch<OfficeAgent>(`/agents/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(body) }),
   deleteAgent: (id: string) =>
     officeFetch<{ ok: boolean; id: string }>(`/agents/${encodeURIComponent(id)}`, { method: "DELETE" }),

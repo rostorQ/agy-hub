@@ -1,8 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { Database, Link2, Plus, X } from "lucide-react";
+import { Link2, Plus, X } from "lucide-react";
 import { OfficeAgent, OfficeAgentStatus, OfficeEdge } from "../../lib/officeApi";
 import { AgentLogo } from "./AgentLogo";
-import { DeskIcon } from "./DeskIcon";
 
 interface OfficeCanvasProps {
   agents: OfficeAgent[];
@@ -14,23 +13,10 @@ interface OfficeCanvasProps {
   onConnectEdge: (sourceId: string, targetId: string) => void;
   onRemoveEdge: (edgeId: string) => void;
   onOpenAddAgent: (posX: number, posY: number) => void;
-  onOpenDbBridge?: (agent: OfficeAgent) => void;
 }
 
-const EXTERNAL_BRIDGE_KEYS = new Set([
-  "pickle",
-  "adotall",
-  "adot_all",
-  "eumcube",
-  "eum_cube",
-  "instinct",
-  "bird",
-  "muse",
-  "manus",
-]);
-
-const NODE_W = 192;
-const NODE_H = 108;
+const NODE_W = 216;
+const NODE_H = 92;
 
 const STATUS_META: Record<OfficeAgentStatus, { dot: string; border: string; label: string }> = {
   idle: { dot: "#94A3B8", border: "#CBD5E1", label: "대기" },
@@ -50,7 +36,6 @@ export function OfficeCanvas({
   onConnectEdge,
   onRemoveEdge,
   onOpenAddAgent,
-  onOpenDbBridge,
 }: OfficeCanvasProps) {
   const [dragging, setDragging] = useState<{
     id: string;
@@ -193,66 +178,107 @@ export function OfficeCanvas({
             height={canvasHeight}
             className="pointer-events-none absolute inset-0"
           >
+            <defs>
+              <marker id="office-arrow-idle" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#94A3B8" />
+              </marker>
+              <marker id="office-arrow-active" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2563EB" />
+              </marker>
+            </defs>
             {edges.map((edge) => {
               const src = agentMap.get(edge.source_id);
               const tgt = agentMap.get(edge.target_id);
               if (!src || !tgt) return null;
               const p1 = getPos(src);
               const p2 = getPos(tgt);
-              const x1 = p1.x + NODE_W;
-              const y1 = p1.y + NODE_H / 2;
-              const x2 = p2.x;
-              const y2 = p2.y + NODE_H / 2;
-              const dx = Math.max(40, Math.abs(x2 - x1) * 0.45);
-              const d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+
+              // Smart directional anchor: Right->Left, Left->Right, or Bottom->Top / Top->Bottom
+              let x1: number, y1: number, x2: number, y2: number, d: string;
+              if (p2.x >= p1.x + NODE_W - 16) {
+                x1 = p1.x + NODE_W;
+                y1 = p1.y + NODE_H / 2;
+                x2 = p2.x;
+                y2 = p2.y + NODE_H / 2;
+                const dx = Math.max(36, Math.abs(x2 - x1) * 0.45);
+                d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+              } else if (p1.x >= p2.x + NODE_W - 16) {
+                x1 = p1.x;
+                y1 = p1.y + NODE_H / 2;
+                x2 = p2.x + NODE_W;
+                y2 = p2.y + NODE_H / 2;
+                const dx = Math.max(36, Math.abs(x2 - x1) * 0.45);
+                d = `M ${x1} ${y1} C ${x1 - dx} ${y1}, ${x2 + dx} ${y2}, ${x2} ${y2}`;
+              } else if (p2.y >= p1.y) {
+                x1 = p1.x + NODE_W / 2;
+                y1 = p1.y + NODE_H;
+                x2 = p2.x + NODE_W / 2;
+                y2 = p2.y;
+                const dy = Math.max(32, Math.abs(y2 - y1) * 0.45);
+                d = `M ${x1} ${y1} C ${x1} ${y1 + dy}, ${x2} ${y2 - dy}, ${x2} ${y2}`;
+              } else {
+                x1 = p1.x + NODE_W / 2;
+                y1 = p1.y;
+                x2 = p2.x + NODE_W / 2;
+                y2 = p2.y + NODE_H;
+                const dy = Math.max(32, Math.abs(y2 - y1) * 0.45);
+                d = `M ${x1} ${y1} C ${x1} ${y1 - dy}, ${x2} ${y2 + dy}, ${x2} ${y2}`;
+              }
+
               const active =
                 selectedAgentId === src.id ||
                 selectedAgentId === tgt.id ||
                 src.status === "working" ||
                 tgt.status === "working";
               return (
-                <g key={edge.id}>
-                  <path
-                    d={d}
-                    fill="none"
-                    stroke={active ? "#2563EB" : "#94A3B8"}
-                    strokeWidth={active ? 1.8 : 1.4}
-                    strokeDasharray="4 4"
-                  />
-                  <circle cx={x2} cy={y2} r={3} fill={active ? "#2563EB" : "#94A3B8"} />
-                </g>
+                <path
+                  key={edge.id}
+                  d={d}
+                  fill="none"
+                  stroke={active ? "#2563EB" : "#94A3B8"}
+                  strokeWidth={active ? 2 : 1.5}
+                  strokeLinecap="round"
+                  markerEnd={active ? "url(#office-arrow-active)" : "url(#office-arrow-idle)"}
+                />
               );
             })}
           </svg>
 
-          {/* Edge midpoint labels & delete buttons */}
+          {/* Edge midpoint delete pills */}
           {edges.map((edge) => {
             const src = agentMap.get(edge.source_id);
             const tgt = agentMap.get(edge.target_id);
             if (!src || !tgt) return null;
             const p1 = getPos(src);
             const p2 = getPos(tgt);
-            const mx = (p1.x + NODE_W + p2.x) / 2;
-            const my = (p1.y + p2.y + NODE_H) / 2;
+            let mx: number, my: number;
+            if (p2.x >= p1.x + NODE_W - 16) {
+              mx = (p1.x + NODE_W + p2.x) / 2;
+              my = (p1.y + p2.y + NODE_H) / 2;
+            } else if (p1.x >= p2.x + NODE_W - 16) {
+              mx = (p1.x + p2.x + NODE_W) / 2;
+              my = (p1.y + p2.y + NODE_H) / 2;
+            } else if (p2.y >= p1.y) {
+              mx = (p1.x + p2.x + NODE_W) / 2;
+              my = (p1.y + NODE_H + p2.y) / 2;
+            } else {
+              mx = (p1.x + p2.x + NODE_W) / 2;
+              my = (p1.y + p2.y + NODE_H) / 2;
+            }
             return (
-              <div
+              <button
                 key={`lbl_${edge.id}`}
-                style={{ left: mx, top: my - 18, transform: "translate(-50%, -50%)" }}
-                className="absolute z-30 inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white/95 px-2 py-0.5 text-[11px] font-medium text-slate-600 shadow-sm"
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onRemoveEdge(edge.id);
+                }}
+                style={{ left: mx, top: my, transform: "translate(-50%, -50%)" }}
+                title="클릭하여 연결 해제"
+                className="absolute z-30 inline-flex h-5 w-5 items-center justify-center rounded-full border border-slate-200 bg-white text-slate-400 shadow-xs transition hover:scale-110 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-600"
               >
-                <span>{edge.label || "handoff"}</span>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onRemoveEdge(edge.id);
-                  }}
-                  title="핸드오프 연결 제거"
-                  className="text-slate-400 hover:text-rose-600"
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              </div>
+                <X className="h-3 w-3" />
+              </button>
             );
           })}
 
@@ -296,12 +322,12 @@ export function OfficeCanvas({
                   left: pos.x,
                   top: pos.y,
                   width: NODE_W,
-                  minHeight: NODE_H,
+                  height: NODE_H,
                   borderColor: isSelected ? "#2563EB" : meta.border,
                   opacity: agent.enabled ? 1 : 0.55,
                   touchAction: "none",
                 }}
-                className={`absolute z-20 cursor-grab rounded-xl border bg-white p-3 text-[#0F172A] shadow-sm transition-shadow active:cursor-grabbing ${
+                className={`absolute z-20 flex cursor-grab flex-col justify-between rounded-2xl border bg-white p-3 text-[#0F172A] shadow-sm transition-shadow active:cursor-grabbing ${
                   isSelected ? "ring-2 ring-[#2563EB]/25" : "hover:shadow-md"
                 } ${isConnectTarget ? "ring-2 ring-dashed ring-[#2563EB]" : ""}`}
               >
@@ -348,7 +374,7 @@ export function OfficeCanvas({
                   }`}
                 />
 
-                <div className="mb-1.5 flex items-center gap-2 pr-5">
+                <div className="flex items-center gap-2 pr-5">
                   <AgentLogo
                     presetKey={agent.preset_key}
                     connType={agent.conn_type}
@@ -356,54 +382,39 @@ export function OfficeCanvas({
                     name={agent.name}
                     size="md"
                   />
-                  <DeskIcon className="h-5 w-10 text-[#334155]/75" />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <span
+                        className="h-2 w-2 shrink-0 rounded-full"
+                        style={{ backgroundColor: meta.dot }}
+                        title={meta.label}
+                      />
+                      <span className="truncate text-[13px] font-bold text-slate-900">{agent.name}</span>
+                    </div>
+                    <p className="truncate text-[11px] text-slate-500">{agent.role}</p>
+                  </div>
                 </div>
 
-                <div className="flex items-center gap-1.5 pr-4 text-sm font-semibold">
+                <div className="flex items-center justify-between gap-1.5 border-t border-slate-100 pt-1.5">
                   <span
-                    className="h-2 w-2 shrink-0 rounded-full"
-                    style={{ backgroundColor: meta.dot }}
-                    title={meta.label}
-                  />
-                  <span className="truncate">{agent.name}</span>
-                </div>
-
-                <div className="mt-1 flex items-center justify-between gap-1 text-xs text-[#475569]">
-                  <span className="truncate">{agent.role}</span>
-                  <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-700">
+                    className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                      agent.conn_type === "이메일브릿지"
+                        ? "bg-amber-50 text-amber-800 ring-1 ring-amber-200/80"
+                        : agent.conn_type === "DB브릿지"
+                        ? "bg-blue-50 text-[#2563EB] ring-1 ring-blue-200/80"
+                        : agent.conn_type === "MCP"
+                        ? "bg-teal-50 text-[#0D9488] ring-1 ring-teal-200/80"
+                        : "bg-violet-50 text-violet-700 ring-1 ring-violet-200/80"
+                    }`}
+                  >
                     {agent.conn_type}
                   </span>
+                  <span className="truncate font-mono text-[10px] text-slate-400" title={agent.endpoint}>
+                    {agent.conn_type === "이메일브릿지"
+                      ? agent.endpoint.replace(/^mailto:/, "") || "기본 메일"
+                      : agent.endpoint || "자동"}
+                  </span>
                 </div>
-
-                {agent.endpoint && (
-                  <p className="mt-1 truncate font-mono text-[10px] text-slate-400" title={agent.endpoint}>
-                    {agent.endpoint}
-                  </p>
-                )}
-
-                {(agent.conn_type === "DB브릿지" ||
-                  agent.conn_type === "이메일브릿지" ||
-                  agent.conn_type === "브릿지" ||
-                  agent.conn_type === "커넥터" ||
-                  EXTERNAL_BRIDGE_KEYS.has((agent.preset_key || "").toLowerCase())) && (
-                  <div className="mt-2 flex items-center gap-1 border-t border-slate-100 pt-1.5">
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onOpenDbBridge?.(agent);
-                      }}
-                      className={`inline-flex flex-1 items-center justify-center gap-1 rounded-md border px-2 py-1 text-[10px] font-semibold ${
-                        agent.conn_type === "이메일브릿지"
-                          ? "border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100"
-                          : "border-blue-200 bg-blue-50 text-[#2563EB] hover:bg-blue-100"
-                      }`}
-                    >
-                      <Database className="h-2.5 w-2.5" />
-                      {agent.conn_type === "이메일브릿지" ? "이메일·DB 브릿지" : "DB 브릿지 조회"}
-                    </button>
-                  </div>
-                )}
               </div>
             );
           })}

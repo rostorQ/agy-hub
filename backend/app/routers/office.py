@@ -46,6 +46,7 @@ SAFE_FILENAME_RE = re.compile(r"[^a-zA-Z0-9가-힣._-]+")
 
 
 class AgentCreateRequest(BaseModel):
+    id: str = Field(default="", max_length=48)
     name: str = Field(..., min_length=1, max_length=80)
     role: str = Field(..., min_length=1, max_length=80)
     preset_key: str = Field(default="", max_length=40)
@@ -56,6 +57,7 @@ class AgentCreateRequest(BaseModel):
 
 
 class AgentPatchRequest(BaseModel):
+    new_id: str | None = Field(default=None, max_length=48)
     name: str | None = Field(default=None, max_length=80)
     role: str | None = Field(default=None, max_length=80)
     conn_type: str | None = Field(default=None, max_length=20)
@@ -796,9 +798,15 @@ async def create_office_agent(payload: AgentCreateRequest) -> dict[str, Any]:
     conn_type = payload.conn_type.strip()
     if conn_type not in VALID_CONN_TYPES:
         raise HTTPException(status_code=400, detail="유효하지 않은 연결 타입입니다.")
-    aid = f"agt_{uuid.uuid4().hex[:8]}"
+    raw_id = re.sub(r"[^a-zA-Z0-9_-]+", "-", (payload.id or "").strip()).strip("-")
+    aid = raw_id[:48] if raw_id else f"agt_{uuid.uuid4().hex[:8]}"
     now_iso = settings.now_iso()
     async with get_db() as db:
+        dup_cur = await db.execute("SELECT id FROM office_agents WHERE id = ?", (aid,))
+        if await dup_cur.fetchone():
+            await dup_cur.close()
+            raise HTTPException(status_code=409, detail=f"이미 사용 중인 에이전트 ID입니다: {aid}")
+        await dup_cur.close()
         await db.execute(
             """
             INSERT INTO office_agents
@@ -847,19 +855,40 @@ async def patch_office_agent(agent_id: str, payload: AgentPatchRequest) -> dict[
         if ag_status not in VALID_AGENT_STATUSES:
             raise HTTPException(status_code=400, detail="유효하지 않은 에이전트 상태입니다.")
 
+        target_id = agent_id
+        if payload.new_id is not None and payload.new_id.strip():
+            cleaned_new = re.sub(r"[^a-zA-Z0-9_-]+", "-", payload.new_id.strip()).strip("-")[:48]
+            if not cleaned_new:
+                raise HTTPException(status_code=400, detail="유효한 에이전트 ID(영문/숫자/-/_)를 입력해 주세요.")
+            if cleaned_new != agent_id:
+                dup_cur = await db.execute("SELECT id FROM office_agents WHERE id = ?", (cleaned_new,))
+                if await dup_cur.fetchone():
+                    await dup_cur.close()
+                    raise HTTPException(status_code=409, detail=f"이미 사용 중인 에이전트 ID입니다: {cleaned_new}")
+                await dup_cur.close()
+                await db.execute("PRAGMA foreign_keys = OFF;")
+                await db.execute("UPDATE office_agents SET id = ? WHERE id = ?", (cleaned_new, agent_id))
+                await db.execute("UPDATE office_edges SET source_id = ? WHERE source_id = ?", (cleaned_new, agent_id))
+                await db.execute("UPDATE office_edges SET target_id = ? WHERE target_id = ?", (cleaned_new, agent_id))
+                await db.execute("UPDATE office_tasks SET agent_id = ? WHERE agent_id = ?", (cleaned_new, agent_id))
+                await db.execute("UPDATE office_artifacts SET agent_id = ? WHERE agent_id = ?", (cleaned_new, agent_id))
+                await db.execute("UPDATE office_approvals SET agent_id = ? WHERE agent_id = ?", (cleaned_new, agent_id))
+                await db.execute("PRAGMA foreign_keys = ON;")
+                target_id = cleaned_new
+
         await db.execute(
             """
             UPDATE office_agents
             SET name = ?, role = ?, conn_type = ?, endpoint = ?, enabled = ?, pos_x = ?, pos_y = ?, status = ?
             WHERE id = ?
             """,
-            (name, role, conn_type, endpoint, enabled, pos_x, pos_y, ag_status, agent_id),
+            (name, role, conn_type, endpoint, enabled, pos_x, pos_y, ag_status, target_id),
         )
         await db.commit()
-        cur2 = await db.execute("SELECT * FROM office_agents WHERE id = ?", (agent_id,))
+        cur2 = await db.execute("SELECT * FROM office_agents WHERE id = ?", (target_id,))
         updated = _row_to_agent(await cur2.fetchone())
         await cur2.close()
-    await broker.publish("office.updated", {"agent_updated": agent_id})
+    await broker.publish("office.updated", {"agent_updated": target_id})
     return updated
 
 

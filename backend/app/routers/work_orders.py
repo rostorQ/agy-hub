@@ -331,8 +331,15 @@ async def reclaim_expired_leases() -> int:
     return reclaimed
 
 
-async def _unlock_dependent_orders(completed_id: str, output_ref: str) -> list[str]:
+async def _unlock_dependent_orders(
+    completed_id: str,
+    output_ref: str,
+    *,
+    upstream_output: str = "",
+) -> list[str]:
     """Unlock blocked orders in work_order_deps when all their upstream dependencies are completed."""
+    from app.queue_sync import dispatch_work_order_to_office
+
     now_iso = settings.now_iso()
     rows = await queue_db.fetch_all(
         """
@@ -344,6 +351,7 @@ async def _unlock_dependent_orders(completed_id: str, output_ref: str) -> list[s
         (completed_id,),
     )
     unlocked: list[str] = []
+    unlocked_orders: list[dict[str, Any]] = []
     for r in rows:
         order = _row_to_order(r)
         dep_rows = await queue_db.fetch_all(
@@ -375,9 +383,15 @@ async def _unlock_dependent_orders(completed_id: str, output_ref: str) -> list[s
             _sync_order_file(order)
             await _log_event(order["id"], "unlocked", "system", {"unlocked_by": completed_id, "output_ref": output_ref})
             unlocked.append(order["id"])
+            unlocked_orders.append(order)
 
-    for uid in unlocked:
-        await broker.publish("queue.unlocked", {"id": uid, "unlocked_by": completed_id})
+    for uo in unlocked_orders:
+        await broker.publish("queue.unlocked", {"id": uo["id"], "unlocked_by": completed_id})
+        if uo.get("cost_tier") == "oauth_free":
+            try:
+                await dispatch_work_order_to_office(uo, upstream_output=upstream_output)
+            except Exception as exc:
+                logger.warning("Auto-dispatch of unlocked DAG order %s failed: %s", uo["id"], exc)
     return unlocked
 
 
@@ -860,7 +874,11 @@ async def complete_work_order(order_id: str, payload: WorkOrderCompleteRequest) 
     unlocked: list[str] = []
     if final_status == "completed":
         output_ref = updated["output_file_path"] or str(_queue_root() / "done" / f"{order_id}.md")
-        unlocked = await _unlock_dependent_orders(order_id, output_ref)
+        unlocked = await _unlock_dependent_orders(
+            order_id,
+            output_ref,
+            upstream_output=payload.result_markdown.strip(),
+        )
         try:
             from app.email_bridge import maybe_save_completed_answer_to_email_draft
 
@@ -1162,7 +1180,19 @@ async def launch_workflow_template(payload: WorkflowTemplateLaunchRequest) -> di
         created.append(order)
         prev_id = order["id"]
 
-    return {"run_id": run_id, "template_id": tpl["id"], "orders": created}
+    # Immediately dispatch Step 1 to an enabled Office agent so the DAG starts running right away
+    dispatched_task_id: str | None = None
+    if created:
+        from app.queue_sync import dispatch_work_order_to_office
+
+        try:
+            dispatched_task_id = await dispatch_work_order_to_office(created[0])
+            if dispatched_task_id:
+                created[0]["status"] = "working"
+        except Exception as exc:
+            logger.warning("Initial DAG template dispatch failed for %s: %s", created[0]["id"], exc)
+
+    return {"run_id": run_id, "template_id": tpl["id"], "orders": created, "started_task_id": dispatched_task_id}
 
 
 # ---------------------------------------------------------------------------
@@ -1182,11 +1212,30 @@ class EmailDraftReplyRequest(BaseModel):
     actor: str = Field(default="email-bridge", max_length=80)
 
 
+class EmailBridgeConfigUpdateRequest(BaseModel):
+    enabled: bool | None = None
+    imap_host: str | None = Field(default=None, max_length=200)
+    imap_port: int | None = Field(default=None, ge=1, le=65535)
+    smtp_host: str | None = Field(default=None, max_length=200)
+    smtp_port: int | None = Field(default=None, ge=1, le=65535)
+    send_on_dispatch: bool | None = None
+    user: str | None = Field(default=None, max_length=200)
+    password: str | None = Field(default=None, max_length=300)
+    clear_password: bool = False
+    drafts_folder: str | None = Field(default=None, max_length=120)
+    inbox_folder: str | None = Field(default=None, max_length=120)
+
+
 @router.get("/email-bridge/status", dependencies=[Depends(require_queue_caller)])
 async def get_email_bridge_status() -> dict[str, Any]:
-    from app.email_bridge import ANSWER_MARKER, get_drafts_cursor, is_email_bridge_configured
+    from app.email_bridge import (
+        ANSWER_MARKER,
+        get_drafts_cursor,
+        get_public_email_bridge_config,
+    )
 
     drafts_count, drafts_uidnext = await get_drafts_cursor()
+    cfg = get_public_email_bridge_config()
     rows = await queue_db.fetch_all(
         """
         SELECT id, order_id, direction, external_ref, delivery_status, raw_payload, created_at
@@ -1209,18 +1258,28 @@ async def get_email_bridge_status() -> dict[str, Any]:
         for r in rows
     ]
     return {
-        "enabled": bool(settings.email_bridge_enabled),
-        "configured": is_email_bridge_configured(),
-        "imap_host": settings.email_bridge_imap_host or "",
-        "imap_port": int(settings.email_bridge_imap_port or 993),
-        "imap_user": settings.email_bridge_user or "",
-        "drafts_folder": settings.email_bridge_drafts_folder or "(자동 감지)",
+        **cfg,
+        "drafts_folder": cfg["drafts_folder"] or "(자동 감지)",
+        "drafts_folder_raw": cfg["drafts_folder"],
         "drafts_count": drafts_count if drafts_count >= 0 else 0,
         "drafts_uidnext": drafts_uidnext,
-        "inbox_folder": settings.email_bridge_inbox_folder or "INBOX",
         "answer_marker": ANSWER_MARKER,
         "recent_deliveries": deliveries,
     }
+
+
+@router.put("/email-bridge/config", dependencies=[Depends(require_auth)])
+async def update_email_bridge_config(payload: EmailBridgeConfigUpdateRequest) -> dict[str, Any]:
+    from app.email_bridge import save_email_bridge_config
+
+    return await save_email_bridge_config(payload.model_dump(exclude_none=True))
+
+
+@router.post("/email-bridge/test", dependencies=[Depends(require_auth)])
+async def test_email_bridge() -> dict[str, Any]:
+    from app.email_bridge import test_email_bridge_connection
+
+    return await test_email_bridge_connection()
 
 
 @router.post("/email-bridge/sync", dependencies=[Depends(require_queue_caller)])

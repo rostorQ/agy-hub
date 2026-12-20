@@ -183,8 +183,16 @@ export const queueApi = {
       configured: boolean;
       imap_host: string;
       imap_port: number;
+      smtp_host: string;
+      resolved_smtp_host: string;
+      smtp_port: number;
+      send_on_dispatch: boolean;
       imap_user: string;
+      has_password: boolean;
       drafts_folder: string;
+      drafts_folder_raw?: string;
+      drafts_count: number;
+      drafts_uidnext: number;
       inbox_folder: string;
       answer_marker: string;
       recent_deliveries: Array<{
@@ -198,13 +206,54 @@ export const queueApi = {
       }>;
     }>("/email-bridge/status"),
 
+  updateEmailBridgeConfig: (body: {
+    enabled?: boolean;
+    imap_host?: string;
+    imap_port?: number;
+    smtp_host?: string;
+    smtp_port?: number;
+    send_on_dispatch?: boolean;
+    user?: string;
+    password?: string;
+    clear_password?: boolean;
+    drafts_folder?: string;
+    inbox_folder?: string;
+  }) =>
+    queueFetch<{
+      enabled: boolean;
+      configured: boolean;
+      imap_host: string;
+      imap_port: number;
+      smtp_host: string;
+      resolved_smtp_host: string;
+      smtp_port: number;
+      send_on_dispatch: boolean;
+      imap_user: string;
+      has_password: boolean;
+      drafts_folder: string;
+      inbox_folder: string;
+    }>("/email-bridge/config", { method: "PUT", body: JSON.stringify(body) }),
+
+  testEmailBridge: () =>
+    queueFetch<{
+      ok: boolean;
+      drafts_folder?: string;
+      drafts_count?: number;
+      drafts_uidnext?: number;
+      smtp_host?: string;
+      error?: string;
+    }>("/email-bridge/test", { method: "POST" }),
+
   syncEmailBridge: () =>
     queueFetch<{
       ok: boolean;
       configured: boolean;
       drafts_folder?: string;
+      drafts_count?: number;
+      drafts_increased?: boolean;
       created_from_inbox: number;
       completed_from_drafts: number;
+      cleaned_emails?: number;
       created_ids?: string[];
       completed_ids?: string[];
     }>("/email-bridge/sync", { method: "POST" }),

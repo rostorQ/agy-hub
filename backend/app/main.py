@@ -47,6 +47,9 @@ async def _background_sweeper_loop() -> None:
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     await init_db()
     await guardrails.load_from_db()
+    from app.email_bridge import load_email_bridge_config
+
+    await load_email_bridge_config()
     queue_db.set_on_pg_notify(handle_pg_queue_notify)
     await queue_db.init()
     async with get_db() as db:
