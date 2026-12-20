@@ -1236,26 +1236,27 @@ export function AgyConsoleView({
                     </button>
                   </div>
                 </div>
-                {lastDelegation.kind === "handoff" && (
+                {(lastDelegation.kind === "db_bridge" || lastDelegation.kind === "handoff") && (
                   <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-teal-800">
                     <span>
-                      전용 작업큐(<code>{lastDelegation.work_order_id ?? lastDelegation.id}</code>)에 자동 등록되었습니다.
+                      <b>DB브릿지</b> 작업큐(<code>{lastDelegation.work_order_id ?? lastDelegation.id}</code>
+                      {lastDelegation.role_tag ? ` · @${lastDelegation.role_tag}` : ""})에 자동 등록되었습니다. 외부 에이전트가 DB에 답변을 쓰면 산출물로 자동 저장됩니다.
                     </span>
                     {onOpenOffice && (
                       <div className="flex items-center gap-1.5">
                         <button
                           type="button"
-                          onClick={() => onOpenOffice("approvals")}
-                          className="rounded-lg bg-teal-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-teal-800"
+                          onClick={() => onOpenOffice("db_bridge")}
+                          className="rounded-lg bg-[#2563EB] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-700"
                         >
-                          결재·핸드오프 열기
+                          DB 브릿지 보기
                         </button>
                         <button
                           type="button"
                           onClick={() => onOpenOffice("queue")}
                           className="rounded-lg border border-teal-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-teal-800 hover:bg-teal-50"
                         >
-                          공용 큐 보기
+                          공용 큐
                         </button>
                       </div>
                     )}

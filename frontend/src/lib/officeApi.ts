@@ -1,6 +1,6 @@
 import { requestJson } from "./api";
 
-export type OfficeConnType = "A2A" | "MCP" | "브릿지" | "커넥터";
+export type OfficeConnType = "A2A" | "MCP" | "DB브릿지" | "브릿지" | "커넥터";
 export type OfficeAgentStatus = "idle" | "working" | "input-required" | "paused" | "failed";
 export type OfficeTaskState =
   | "submitted"

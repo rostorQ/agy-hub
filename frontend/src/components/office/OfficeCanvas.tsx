@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ClipboardCheck, Copy, Link2, Plus, X } from "lucide-react";
+import { Database, Link2, Plus, X } from "lucide-react";
 import { OfficeAgent, OfficeAgentStatus, OfficeEdge } from "../../lib/officeApi";
 import { DeskIcon } from "./DeskIcon";
 
@@ -13,8 +13,7 @@ interface OfficeCanvasProps {
   onConnectEdge: (sourceId: string, targetId: string) => void;
   onRemoveEdge: (edgeId: string) => void;
   onOpenAddAgent: (posX: number, posY: number) => void;
-  onCopyBridgePrompt?: (agent: OfficeAgent) => void;
-  onOpenBridgeResult?: (agent: OfficeAgent) => void;
+  onOpenDbBridge?: (agent: OfficeAgent) => void;
 }
 
 const EXTERNAL_BRIDGE_KEYS = new Set([
@@ -50,8 +49,7 @@ export function OfficeCanvas({
   onConnectEdge,
   onRemoveEdge,
   onOpenAddAgent,
-  onCopyBridgePrompt,
-  onOpenBridgeResult,
+  onOpenDbBridge,
 }: OfficeCanvasProps) {
   const [dragging, setDragging] = useState<{
     id: string;
@@ -373,7 +371,8 @@ export function OfficeCanvas({
                   </p>
                 )}
 
-                {(agent.conn_type === "브릿지" ||
+                {(agent.conn_type === "DB브릿지" ||
+                  agent.conn_type === "브릿지" ||
                   agent.conn_type === "커넥터" ||
                   EXTERNAL_BRIDGE_KEYS.has((agent.preset_key || "").toLowerCase())) && (
                   <div className="mt-2 flex items-center gap-1 border-t border-slate-100 pt-1.5">
@@ -381,21 +380,11 @@ export function OfficeCanvas({
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        onCopyBridgePrompt?.(agent);
+                        onOpenDbBridge?.(agent);
                       }}
-                      className="inline-flex flex-1 items-center justify-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-1.5 py-1 text-[10px] font-medium text-slate-700 hover:border-[#2563EB] hover:text-[#2563EB]"
+                      className="inline-flex flex-1 items-center justify-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2 py-1 text-[10px] font-semibold text-[#2563EB] hover:bg-blue-100"
                     >
-                      <Copy className="h-2.5 w-2.5" /> 지시서 복사
-                    </button>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onOpenBridgeResult?.(agent);
-                      }}
-                      className="inline-flex flex-1 items-center justify-center gap-1 rounded-md border border-teal-200 bg-teal-50 px-1.5 py-1 text-[10px] font-medium text-[#0D9488] hover:bg-teal-100"
-                    >
-                      <ClipboardCheck className="h-2.5 w-2.5" /> 결과 등록
+                      <Database className="h-2.5 w-2.5" /> DB 브릿지 조회
                     </button>
                   </div>
                 )}

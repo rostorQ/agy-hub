@@ -8,16 +8,17 @@ export interface DelegationTarget {
   preset_key: string;
   endpoint: string;
   status: string;
-  mode: "task" | "handoff_manual" | "handoff_webhook";
+  mode: "task" | "db_bridge" | "handoff_manual" | "handoff_webhook";
   mode_label: string;
 }
 
 export interface DelegationResult {
-  kind: "task" | "handoff";
+  kind: "task" | "db_bridge" | "handoff";
   id: string;
   work_order_id?: string;
+  role_tag?: string;
   state: string;
-  mode?: "manual_copy" | "webhook";
+  mode?: "db_bridge" | "manual_copy" | "webhook";
   agent_id: string;
   agent_name: string;
   mode_label: string;

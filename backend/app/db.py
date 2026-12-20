@@ -163,7 +163,7 @@ CREATE TABLE IF NOT EXISTS office_agents (
     name        TEXT NOT NULL,
     role        TEXT NOT NULL,
     preset_key  TEXT NOT NULL DEFAULT '',
-    conn_type   TEXT NOT NULL DEFAULT 'A2A' CHECK (conn_type IN ('A2A', 'MCP', '브릿지', '커넥터')),
+    conn_type   TEXT NOT NULL DEFAULT 'A2A' CHECK (conn_type IN ('A2A', 'MCP', 'DB브릿지', '브릿지', '커넥터')),
     endpoint    TEXT NOT NULL DEFAULT '',
     status      TEXT NOT NULL DEFAULT 'idle' CHECK (status IN ('idle', 'working', 'input-required', 'paused', 'failed')),
     enabled     INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
@@ -522,6 +522,36 @@ async def init_db() -> None:
                 )
             else:
                 logger.error("APP_PIN_RAW is invalid (%s); PIN remains unconfigured.", err)
+
+        # Idempotent migration: widen office_agents.conn_type CHECK to allow 'DB브릿지' on existing DBs
+        oa_cur = await db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='office_agents'")
+        oa_row = await oa_cur.fetchone()
+        await oa_cur.close()
+        if oa_row and "DB브릿지" not in str(oa_row["sql"] or ""):
+            await db.execute("PRAGMA foreign_keys = OFF;")
+            await db.executescript(
+                """
+                CREATE TABLE office_agents_new (
+                    id          TEXT PRIMARY KEY,
+                    name        TEXT NOT NULL,
+                    role        TEXT NOT NULL,
+                    preset_key  TEXT NOT NULL DEFAULT '',
+                    conn_type   TEXT NOT NULL DEFAULT 'A2A' CHECK (conn_type IN ('A2A', 'MCP', 'DB브릿지', '브릿지', '커넥터')),
+                    endpoint    TEXT NOT NULL DEFAULT '',
+                    status      TEXT NOT NULL DEFAULT 'idle' CHECK (status IN ('idle', 'working', 'input-required', 'paused', 'failed')),
+                    enabled     INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+                    pos_x       REAL NOT NULL DEFAULT 120,
+                    pos_y       REAL NOT NULL DEFAULT 120,
+                    created_at  TEXT NOT NULL
+                );
+                INSERT INTO office_agents_new (id, name, role, preset_key, conn_type, endpoint, status, enabled, pos_x, pos_y, created_at)
+                SELECT id, name, role, preset_key, conn_type, endpoint, status, enabled, pos_x, pos_y, created_at FROM office_agents;
+                DROP TABLE office_agents;
+                ALTER TABLE office_agents_new RENAME TO office_agents;
+                """
+            )
+            await db.execute("PRAGMA foreign_keys = ON;")
+            logger.info("Migrated office_agents.conn_type CHECK constraint to include 'DB브릿지'.")
 
         # Seed default AI Office Command Center starter agents once
         office_seeded = await get_setting(db, "office_seeded")

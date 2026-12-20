@@ -24,8 +24,8 @@ def is_external_queue_agent(agent: dict[str, Any]) -> tuple[bool, str]:
     conn_type = str(agent.get("conn_type") or "").strip()
 
     if preset in EXTERNAL_BRIDGE_REGISTRY:
-        return True, preset
-    if conn_type in ("브릿지", "커넥터"):
+        return True, EXTERNAL_BRIDGE_REGISTRY[preset].slug
+    if conn_type in ("DB브릿지", "브릿지", "커넥터"):
         slug = preset or str(agent.get("id") or "external").strip().lower()
         return True, slug
     return False, ""

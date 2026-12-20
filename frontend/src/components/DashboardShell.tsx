@@ -442,7 +442,7 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
         } else if (ev.type === "handoff-ready") {
           showToast({
             title: "외부 핸드오프 준비됨",
-            subtitle: `${data.message ?? "결재·핸드오프 함에서 지시서를 확인하세요."}`,
+            subtitle: `${data.message ?? "오피스 › DB 브릿지 메뉴에서 대기 중인 외부 작업을 확인하세요."}`,
             targetTab: "office",
           });
         } else if (ev.type === "handoff-completed") {
@@ -721,11 +721,20 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
         run: () => openOfficeTab("queue"),
       },
       {
+        id: "nav-office-db-bridge",
+        group: "이동",
+        label: "AI 오피스 › DB 브릿지 (외부 AI 조회)",
+        hint: "서브탭",
+        keywords: "db bridge postgres sql 피클 마누스 뮤즈 버드 브릿지",
+        icon: <Inbox className="h-4 w-4" />,
+        run: () => openOfficeTab("db_bridge"),
+      },
+      {
         id: "nav-office-approvals",
         group: "이동",
-        label: "AI 오피스 › 결재·핸드오프 함",
+        label: "AI 오피스 › 결재함",
         hint: "서브탭",
-        keywords: "approval handoff 결재 승인 핸드오프 브릿지",
+        keywords: "approval 결재 승인",
         icon: <ShieldCheck className="h-4 w-4" />,
         run: () => openOfficeTab("approvals"),
       },

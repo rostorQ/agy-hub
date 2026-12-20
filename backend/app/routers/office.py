@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/office", tags=["office"], dependencies=[Depends(require_auth)])
 
-VALID_CONN_TYPES = {"A2A", "MCP", "브릿지", "커넥터"}
+VALID_CONN_TYPES = {"A2A", "MCP", "DB브릿지", "브릿지", "커넥터"}
 VALID_AGENT_STATUSES = {"idle", "working", "input-required", "paused", "failed"}
 VALID_TASK_STATES = {"submitted", "working", "input-required", "completed", "failed", "paused"}
 SAFE_FILENAME_RE = re.compile(r"[^a-zA-Z0-9가-힣._-]+")

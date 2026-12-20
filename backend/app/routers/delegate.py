@@ -2,19 +2,19 @@ from __future__ import annotations
 
 import logging
 from typing import Any
+import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
-from app.adapters.bridge_adapters import (
-    EXTERNAL_BRIDGE_REGISTRY,
-    manual_bridge_adapter,
-    webhook_connector_adapter,
-)
+from app.adapters.bridge_adapters import EXTERNAL_BRIDGE_REGISTRY
+from app.config import settings
 from app.db import get_db
+from app.events import broker
 from app.guardrails import guardrails
+from app.queue_db import queue_db
 from app.queue_sync import enqueue_external_work_order
-from app.routers.office import TaskCreateRequest, _row_to_agent, create_office_task
+from app.routers.office import TaskCreateRequest, _add_task_event, _row_to_agent, create_office_task
 from app.security import require_auth
 
 logger = logging.getLogger(__name__)
@@ -51,16 +51,12 @@ def _classify_target(agent: dict[str, Any]) -> dict[str, str]:
     if has_live_peer:
         return {"mode": "task", "slug": "", "label": "즉시 실행 (OAuth Peer)"}
 
-    if meta is not None:
-        if meta.handoff_mode == "webhook":
-            return {"mode": "handoff_webhook", "slug": meta.slug, "label": "웹훅 위임"}
-        return {"mode": "handoff_manual", "slug": meta.slug, "label": "수동 핸드오프"}
+    if conn_type in ("DB브릿지", "브릿지", "커넥터") or meta is not None:
+        slug = meta.slug if meta is not None else (preset or str(agent.get("id") or "external").lower())
+        return {"mode": "db_bridge", "slug": slug, "label": f"DB브릿지 (@{slug})"}
 
     if has_http:
         return {"mode": "task", "slug": "", "label": "즉시 실행 (A2A HTTP)"}
-
-    if conn_type in ("브릿지", "커넥터"):
-        return {"mode": "handoff_manual", "slug": preset or "custom_bridge", "label": "수동 핸드오프"}
 
     return {"mode": "task", "slug": "", "label": "즉시 실행 (시뮬레이터)"}
 
@@ -137,78 +133,74 @@ async def delegate_to_external_agent(payload: DelegateRequest) -> dict[str, Any]
             "mode_label": cls["label"],
         }
 
-    if cls["mode"] == "handoff_webhook":
-        webhook_url = agent["endpoint"] if agent["endpoint"].startswith(("http://", "https://")) else None
-        handoff, raw_token = await webhook_connector_adapter.dispatch(
-            agent_slug=cls["slug"],
-            prompt=prompt,
-            webhook_url=webhook_url,
-            ttl_minutes=payload.ttl_minutes,
-            display_name_override=agent["name"],
-        )
-        att_paths = [
-            str(a.get("saved_path") or a.get("path") or "").strip()
-            for a in payload.attachments
-            if str(a.get("saved_path") or a.get("path") or "").strip()
-        ]
-        wo = await enqueue_external_work_order(
-            title=payload.title.strip() or f"[{agent['name']}] {prompt.splitlines()[0][:60]}",
-            prompt=prompt,
-            role_tag=cls["slug"],
-            source_type="bridge_handoff",
-            source_id=handoff["id"],
-            agent_name=agent["name"],
-            cost_tier="standard",
-            input_files=att_paths,
-            require_approval=payload.require_approval,
-        )
-        return {
-            "kind": "handoff",
-            "id": handoff["id"],
-            "work_order_id": wo["id"],
-            "state": handoff["status"],
-            "mode": "webhook",
-            "agent_id": agent["id"],
-            "agent_name": agent["name"],
-            "mode_label": cls["label"],
-            "prompt_payload": handoff["prompt_payload"],
-            "callback_path": f"/api/bridges/callback/{raw_token}",
-            "expires_at": handoff["expires_at"],
-        }
+    # DB브릿지: create linked office_task + enqueue directly into queue-db (no manual copy-paste handoff)
+    if guardrails.kill_switch_on:
+        raise HTTPException(status_code=409, detail="긴급 정지(Kill Switch)가 활성화되어 위임할 수 없습니다.")
 
-    handoff = await manual_bridge_adapter.dispatch(
-        agent_slug=cls["slug"],
-        prompt=prompt,
-        ttl_minutes=payload.ttl_minutes,
-        display_name_override=agent["name"],
-    )
     att_paths = [
         str(a.get("saved_path") or a.get("path") or "").strip()
         for a in payload.attachments
         if str(a.get("saved_path") or a.get("path") or "").strip()
     ]
+    title = payload.title.strip() or f"[{agent['name']}] {prompt.splitlines()[0][:60]}"
+    tid = f"tsk_{uuid.uuid4().hex[:8]}"
+    now_iso = settings.now_iso()
+
     wo = await enqueue_external_work_order(
-        title=payload.title.strip() or f"[{agent['name']}] {prompt.splitlines()[0][:60]}",
+        title=title,
         prompt=prompt,
         role_tag=cls["slug"],
-        source_type="bridge_handoff",
-        source_id=handoff["id"],
+        source_type="office_task",
+        source_id=tid,
         agent_name=agent["name"],
-        cost_tier="oauth_free",
+        cost_tier="standard" if cls["slug"] in ("muse", "manus") else "oauth_free",
         input_files=att_paths,
         require_approval=payload.require_approval,
     )
+
+    async with get_db() as db:
+        await db.execute(
+            """
+            INSERT INTO office_tasks
+                (id, title, prompt, agent_id, state, progress, require_approval, draft_output, created_at, updated_at)
+            VALUES (?, ?, ?, ?, 'working', 25, ?, ?, ?, ?)
+            """,
+            (
+                tid,
+                title,
+                prompt,
+                agent["id"],
+                1 if payload.require_approval else 0,
+                f"DB브릿지 전용 작업큐(`{wo['id']}` · `@{cls['slug']}`)에 등록되어 외부 에이전트 응답을 대기 중입니다.",
+                now_iso,
+                now_iso,
+            ),
+        )
+        await db.execute("UPDATE office_agents SET status = 'working' WHERE id = ?", (agent["id"],))
+        await _add_task_event(
+            db,
+            tid,
+            "working",
+            f"DB브릿지({agent['name']}) 전용 작업큐({wo['id']} · @{cls['slug']}) 자동 등록됨",
+            {"work_order_id": wo["id"], "role_tag": cls["slug"], "mode": "db_bridge"},
+        )
+        await db.commit()
+
+    await broker.publish(
+        "office.task_state",
+        {"task_id": tid, "agent_id": agent["id"], "state": "working", "progress": 25, "work_order_id": wo["id"]},
+    )
+
     return {
-        "kind": "handoff",
-        "id": handoff["id"],
+        "kind": "db_bridge",
+        "id": tid,
         "work_order_id": wo["id"],
-        "state": handoff["status"],
-        "mode": "manual_copy",
+        "role_tag": cls["slug"],
+        "state": wo["status"],
+        "mode": "db_bridge",
         "agent_id": agent["id"],
         "agent_name": agent["name"],
         "mode_label": cls["label"],
-        "prompt_payload": handoff["prompt_payload"],
-        "expires_at": handoff["expires_at"],
     }
 
 

@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   ClipboardCheck,
   Copy,
+  Database,
   Download,
   FileText,
   History,
@@ -15,6 +16,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Search,
   ShieldAlert,
   SlidersHorizontal,
   Sparkles,
@@ -22,10 +24,6 @@ import {
   Trash2,
   XCircle,
 } from "lucide-react";
-import {
-  BridgeHandoff,
-  bridgeApi,
-} from "../lib/bridgeApi";
 import {
   CostTier,
   QueueStatusInfo,
@@ -56,6 +54,7 @@ import {
   ROLE_TEMPLATES,
 } from "../lib/officePresets";
 import { confirmAction } from "../lib/confirm";
+import { DbBridgeView } from "./office/DbBridgeView";
 import { OfficeCanvas } from "./office/OfficeCanvas";
 import { RichBody } from "./RichBody";
 import { Modal } from "./ui/Modal";
@@ -66,7 +65,7 @@ interface OfficeCommandCenterViewProps {
   onNotify: (title: string, subtitle: string, variant?: "success" | "error") => void;
 }
 
-type OfficeSubTab = "office" | "tasks" | "queue" | "approvals" | "agents" | "artifacts";
+type OfficeSubTab = "office" | "tasks" | "queue" | "db_bridge" | "approvals" | "agents" | "artifacts";
 
 const WORK_ORDER_STATUS_STYLE: Record<WorkOrderStatus, { label: string; badge: string }> = {
   pending: { label: "대기(Inbox)", badge: "bg-blue-50 text-blue-700" },
@@ -105,7 +104,8 @@ const ALL_STATES: Array<"all" | OfficeTaskState> = [
 ];
 
 const OFFICE_DRAFTS_KEY = "agy_hub_office_drafts_v1";
-const VALID_SUB_TABS: OfficeSubTab[] = ["office", "tasks", "queue", "approvals", "agents", "artifacts"];
+const VALID_SUB_TABS: OfficeSubTab[] = ["office", "tasks", "queue", "db_bridge", "approvals", "agents", "artifacts"];
+const SUB_TAB_ORDER: OfficeSubTab[] = VALID_SUB_TABS;
 
 function loadSavedOfficeDrafts(): Record<string, unknown> {
   try {
@@ -178,18 +178,9 @@ export function OfficeCommandCenterView({
   const [selectedArtifactId, setSelectedArtifactId] = useState<string | null>(null);
   const [a2aStatus, setA2aStatus] = useState<A2AStatusResponse | null>(null);
   const [approvals, setApprovals] = useState<OfficeApprovalItem[]>([]);
-  const [handoffs, setHandoffs] = useState<BridgeHandoff[]>([]);
   const [guardrailsStatus, setGuardrailsStatus] = useState<OfficeGuardrailsStatus | null>(null);
   const [runningPipeline, setRunningPipeline] = useState(false);
   const [togglingKillSwitch, setTogglingKillSwitch] = useState(false);
-
-  // Phase 4 Bridge Handoff state
-  const [handoffSlug, setHandoffSlug] = useState("pickle");
-  const [handoffPrompt, setHandoffPrompt] = useState(() => String(savedDrafts.handoffPrompt ?? ""));
-  const [handoffWebhookUrl, setHandoffWebhookUrl] = useState("");
-  const [creatingHandoff, setCreatingHandoff] = useState(false);
-  const [handoffResults, setHandoffResults] = useState<Record<string, string>>({});
-  const [completingHandoffId, setCompletingHandoffId] = useState<string | null>(null);
 
   // Universal Work-Order Queue state
   const [workOrders, setWorkOrders] = useState<WorkOrder[]>([]);
@@ -225,6 +216,14 @@ export function OfficeCommandCenterView({
   } | null>(null);
   const [savingQuota, setSavingQuota] = useState(false);
 
+  // DB Bridge & Redesigned Agents UI state
+  const [dbBridgeSlug, setDbBridgeSlug] = useState("pickle");
+  const [agentFilter, setAgentFilter] = useState<"all" | "db_bridge" | "internal" | "disabled">("all");
+  const [agentSearch, setAgentSearch] = useState("");
+  const [showAddAgentModal, setShowAddAgentModal] = useState(false);
+  const [showQueueForm, setShowQueueForm] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
   const loadSeqRef = useRef(0);
   const debounceTimerRef = useRef<number | null>(null);
 
@@ -252,25 +251,45 @@ export function OfficeCommandCenterView({
           qoTitle,
           qoPrompt,
           qoCriteria,
-          handoffPrompt,
           commentsByTask,
         })
       );
     } catch {
       // ignore
     }
-  }, [taskTitle, taskPrompt, qoTitle, qoPrompt, qoCriteria, handoffPrompt, commentsByTask]);
+  }, [taskTitle, taskPrompt, qoTitle, qoPrompt, qoCriteria, commentsByTask]);
+
+  // Keep sub-tab in sync when parent deep-links (e.g. Cmd+K palette) while this view is already mounted
+  useEffect(() => {
+    const target = getInitialSubTab();
+    setSubTab((prev) => (prev === target ? prev : target));
+  }, [refreshSignal]);
+
+  // Number-key shortcuts (1~7) to switch sub-tabs when not typing
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if ((e.target as HTMLElement | null)?.isContentEditable) return;
+      const idx = Number(e.key);
+      if (Number.isInteger(idx) && idx >= 1 && idx <= SUB_TAB_ORDER.length) {
+        setSubTab(SUB_TAB_ORDER[idx - 1]);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   const loadAll = useCallback(async () => {
     const seq = ++loadSeqRef.current;
     try {
-      const [ag, ed, tk, ar, ap, ho, a2a, gr, qo, qs, tpls] = await Promise.all([
+      const [ag, ed, tk, ar, ap, a2a, gr, qo, qs, tpls] = await Promise.all([
         officeApi.getAgents(),
         officeApi.getEdges(),
         officeApi.getTasks(),
         officeApi.getArtifacts(),
         officeApi.getApprovals("pending").catch(() => []),
-        bridgeApi.listHandoffs().catch(() => []),
         officeApi.getA2AStatus().catch(() => null),
         officeApi.getGuardrailsStatus().catch(() => null),
         queueApi.listOrders().catch(() => []),
@@ -278,16 +297,15 @@ export function OfficeCommandCenterView({
         queueApi.listTemplates().catch(() => []),
       ]);
       if (seq !== loadSeqRef.current) return;
+      setLoadError(null);
       setAgents(ag);
       setEdges(ed);
       setTasks(tk);
       setArtifacts(ar);
       setApprovals(ap);
-      setHandoffs(ho);
       setWorkOrders(qo);
       setWorkflowTemplates(tpls);
-      const activeHoCount = ho.filter((h) => h.status === "pending" || h.status === "sent" || h.status === "timeout").length;
-      onPendingCountChange?.(ap.length + activeHoCount);
+      onPendingCountChange?.(ap.length);
       if (qs) setQueueStatusInfo(qs);
       if (a2a) setA2aStatus(a2a);
       if (gr) setGuardrailsStatus(gr);
@@ -296,7 +314,9 @@ export function OfficeCommandCenterView({
       setTaskAgentId((prev) => prev || (ag.find((a) => a.enabled)?.id ?? ""));
     } catch (err) {
       if (seq !== loadSeqRef.current) return;
-      onNotify("오피스 데이터 로드 실패", err instanceof Error ? err.message : String(err), "error");
+      const msg = err instanceof Error ? err.message : String(err);
+      setLoadError(msg);
+      onNotify("오피스 데이터 로드 실패", msg, "error");
     } finally {
       if (seq === loadSeqRef.current) setLoading(false);
     }
@@ -350,6 +370,10 @@ export function OfficeCommandCenterView({
     [tasks, stateFilter]
   );
   const selectedAgent = selectedAgentId ? agentById.get(selectedAgentId) ?? null : null;
+  const selectedIsDb =
+    !!selectedAgent &&
+    (selectedAgent.conn_type === "DB브릿지" || selectedAgent.conn_type === "브릿지" || selectedAgent.conn_type === "커넥터");
+  const showSkeleton = loading && agents.length === 0 && tasks.length === 0 && !loadError;
   const selectedArtifact = useMemo(
     () => artifacts.find((a) => a.id === selectedArtifactId) ?? artifacts[0] ?? null,
     [artifacts, selectedArtifactId]
@@ -449,6 +473,7 @@ export function OfficeCommandCenterView({
       });
       setNewName("");
       setPendingSlotPos(null);
+      setShowAddAgentModal(false);
       await loadAll();
       onNotify("에이전트 배치 완료", `${cleanName} (${newConnType})`);
       setSubTab("office");
@@ -578,67 +603,6 @@ export function OfficeCommandCenterView({
     }
   };
 
-  const activeHandoffs = useMemo(
-    () => handoffs.filter((h) => h.status === "pending" || h.status === "sent" || h.status === "timeout"),
-    [handoffs]
-  );
-
-  const handleCreateHandoff = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!handoffPrompt.trim() || creatingHandoff) return;
-    setCreatingHandoff(true);
-    try {
-      const created = await bridgeApi.createHandoff({
-        agent_slug: handoffSlug,
-        prompt: handoffPrompt.trim(),
-        webhook_url: handoffWebhookUrl.trim() || undefined,
-      });
-      setHandoffPrompt("");
-      await loadAll();
-      onNotify(
-        "외부 핸드오프 준비됨",
-        `${created.display_name} (${created.handoff_mode === "webhook" ? "웹훅" : "수동 복사"})`
-      );
-    } catch (err) {
-      onNotify("핸드오프 생성 실패", err instanceof Error ? err.message : String(err), "error");
-    } finally {
-      setCreatingHandoff(false);
-    }
-  };
-
-  const handleCompleteHandoff = async (handoffId: string) => {
-    const resultText = (handoffResults[handoffId] ?? "").trim();
-    if (!resultText) {
-      onNotify("결과 입력 필요", "외부 앱에서 받은 실행 결과를 붙여넣어 주세요.", "error");
-      return;
-    }
-    setCompletingHandoffId(handoffId);
-    try {
-      await bridgeApi.completeHandoff(handoffId, resultText);
-      setHandoffResults((prev) => ({ ...prev, [handoffId]: "" }));
-      await loadAll();
-      onNotify("핸드오프 완료 & 보고서 생성", "산출물 탭과 /workspace/_work/office/에 저장되었습니다.");
-    } catch (err) {
-      onNotify("결과 등록 실패", err instanceof Error ? err.message : String(err), "error");
-    } finally {
-      setCompletingHandoffId(null);
-    }
-  };
-
-  const handleCopyBridgeNodePrompt = async (agent: OfficeAgent) => {
-    const slug = (agent.preset_key || agent.name).toLowerCase();
-    const existing = activeHandoffs.find((h) => h.agent_slug === slug || h.display_name === agent.name);
-    const text =
-      existing?.prompt_payload ||
-      `[AI Office 외부 핸드오프 · ${agent.name}]\n역할: ${agent.role}\n주의: 전화·결제·예약 등 비가역 작업은 반드시 최종 확인 후 실행하세요.`;
-    try {
-      await navigator.clipboard.writeText(text);
-      onNotify("지시서 복사 완료", `${agent.name} 지시서를 클립보드에 복사했습니다.`);
-    } catch {
-      onNotify("복사 실패", "클립보드 권한을 확인해 주세요.", "error");
-    }
-  };
-
   const handleCopyArtifact = async (content: string) => {
     try {
       await navigator.clipboard.writeText(content);
@@ -667,6 +631,7 @@ export function OfficeCommandCenterView({
       setQoPrompt("");
       setQoDependsOn("");
       setQoCriteria("");
+      setShowQueueForm(false);
       onNotify(
         "공용 큐 작업지시서 등록됨",
         `${order.id} · ${order.status === "blocked" ? "선행 작업 완료 대기(DAG)" : "에이전트 Claim 대기 중"}`
@@ -884,37 +849,53 @@ export function OfficeCommandCenterView({
     }
   };
 
-  const handleCancelHandoff = async (handoffId: string, name: string) => {
-    const ok = await confirmAction({
-      title: "외부 핸드오프 취소",
-      message: `"${name}" 핸드오프(${handoffId})와 연결된 공용 큐 작업을 취소할까요?`,
-      confirmLabel: "취소",
-      danger: true,
-    });
-    if (!ok) return;
-    try {
-      await bridgeApi.cancelHandoff(handoffId);
-      await loadAll();
-      onNotify("핸드오프 취소됨", handoffId);
-    } catch (err) {
-      onNotify("핸드오프 취소 실패", err instanceof Error ? err.message : String(err), "error");
-    }
-  };
-
   return (
     <div className="space-y-4">
-      {/* Header + 5 MVP Sub-tabs + 2 Future Placeholders */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white px-4 py-3 shadow-sm">
-        <div>
-          <h1 className="text-base font-bold tracking-tight text-slate-900">
-            AI Office Command Center
-          </h1>
-          <p className="text-xs text-slate-500">
-            2D 도식 오피스 · Direct Peer(agy-1/2/3) & A2A/MCP 통합 지휘 · HITL 결재 · 산출물 관리
-          </p>
+      {/* Header: Tier 1 (title + safety/refresh controls) / Tier 2 (scrollable sub-tabs) */}
+      <div className="rounded-2xl border border-slate-200 bg-white shadow-sm">
+        <div className="flex items-start justify-between gap-3 px-4 pt-3">
+          <div className="min-w-0">
+            <h1 className="text-base font-bold tracking-tight text-slate-900">
+              AI Office Command Center
+            </h1>
+            <p className="truncate text-xs text-slate-500">
+              2D 도식 오피스 · Direct Peer(agy-1/2/3) & DB브릿지(queue-db) 통합 지휘 · HITL 결재 · 산출물 관리
+            </p>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => void loadAll()}
+              title="새로고침"
+              aria-label="새로고침"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+            </button>
+            <button
+              type="button"
+              disabled={togglingKillSwitch}
+              onClick={() => void handleToggleKillSwitch()}
+              title="실행 중인 모든 오피스 에이전트 작업 즉시 중단"
+              className={`inline-flex h-8 items-center gap-1.5 rounded-xl px-3 text-xs font-semibold transition disabled:opacity-50 ${
+                guardrailsStatus?.kill_switch_on
+                  ? "bg-rose-600 text-white shadow-sm hover:bg-rose-700"
+                  : "border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100"
+              }`}
+            >
+              <AlertOctagon className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">
+                {guardrailsStatus?.kill_switch_on ? "긴급 정지 해제" : "긴급 정지"}
+              </span>
+            </button>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div
+          role="tablist"
+          aria-label="오피스 서브메뉴"
+          className="flex items-center gap-1.5 overflow-x-auto px-4 pb-3 pt-2.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        >
           {(
             [
               { id: "office", label: "오피스", icon: LayoutGrid },
@@ -925,7 +906,15 @@ export function OfficeCommandCenterView({
                 icon: Inbox,
                 count: workOrders.filter((o) => o.status === "pending" || o.status === "working" || o.status === "blocked").length,
               },
-              { id: "approvals", label: "결재·핸드오프", icon: ClipboardCheck, count: approvals.length + activeHandoffs.length, warn: true },
+              {
+                id: "db_bridge",
+                label: "DB 브릿지",
+                icon: Database,
+                count: workOrders.filter(
+                  (o) => o.role_tag.toLowerCase() !== "general" && (o.status === "pending" || o.status === "working")
+                ).length,
+              },
+              { id: "approvals", label: "결재함", icon: ClipboardCheck, count: approvals.length, warn: true },
               { id: "agents", label: "에이전트", icon: Bot, count: agents.length },
               { id: "artifacts", label: "산출물", icon: FileText, count: artifacts.length },
             ] as const
@@ -938,8 +927,11 @@ export function OfficeCommandCenterView({
               <button
                 key={tab.id}
                 type="button"
+                role="tab"
+                aria-selected={active}
+                title={`${tab.label} (단축키 ${SUB_TAB_ORDER.indexOf(tab.id) + 1})`}
                 onClick={() => setSubTab(tab.id)}
-                className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition ${
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition ${
                   active
                     ? "bg-slate-900 text-white shadow-sm"
                     : "bg-slate-100/80 text-slate-700 hover:bg-slate-200/80"
@@ -949,7 +941,7 @@ export function OfficeCommandCenterView({
                 <span>{tab.label}</span>
                 {count > 0 && (
                   <span
-                    className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums ${
+                    className={`rounded-full px-1.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${
                       isWarn
                         ? "bg-amber-500 text-white"
                         : active
@@ -963,32 +955,24 @@ export function OfficeCommandCenterView({
               </button>
             );
           })}
+        </div>
+      </div>
 
-          <button
-            type="button"
-            disabled={togglingKillSwitch}
-            onClick={() => void handleToggleKillSwitch()}
-            title="실행 중인 모든 오피스 에이전트 작업 즉시 중단"
-            className={`ml-1 inline-flex h-8 items-center gap-1.5 rounded-xl px-3 text-xs font-semibold transition disabled:opacity-50 ${
-              guardrailsStatus?.kill_switch_on
-                ? "bg-rose-600 text-white shadow-sm hover:bg-rose-700"
-                : "border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100"
-            }`}
-          >
-            <AlertOctagon className="h-3.5 w-3.5" />
-            {guardrailsStatus?.kill_switch_on ? "긴급 정지 해제" : "긴급 정지"}
-          </button>
-
+      {loadError && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800">
+          <span className="inline-flex items-center gap-2 font-semibold">
+            <ShieldAlert className="h-4 w-4 text-rose-600" />
+            오피스 데이터를 불러오지 못했습니다: {loadError}
+          </span>
           <button
             type="button"
             onClick={() => void loadAll()}
-            title="새로고침"
-            className="inline-flex h-8 w-8 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+            className="rounded-lg bg-rose-600 px-3 py-1 text-xs font-semibold text-white hover:bg-rose-700"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+            다시 시도
           </button>
         </div>
-      </div>
+      )}
 
       {guardrailsStatus?.kill_switch_on && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-rose-300 bg-rose-50 px-4 py-3 text-xs text-rose-800">
@@ -1007,9 +991,48 @@ export function OfficeCommandCenterView({
         </div>
       )}
 
+      {showSkeleton && (
+        <div className="space-y-3" aria-busy="true" aria-label="오피스 데이터 로딩 중">
+          {[0, 1, 2].map((i) => (
+            <div key={i} className="animate-pulse rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+              <div className="h-3 w-1/3 rounded bg-slate-200" />
+              <div className="mt-3 h-3 w-2/3 rounded bg-slate-100" />
+              <div className="mt-2 h-3 w-1/2 rounded bg-slate-100" />
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className={showSkeleton ? "hidden" : "space-y-4"}>
       {/* 1) OFFICE 2D CANVAS */}
       {subTab === "office" && (
         <div className="space-y-4">
+          {/* Mobile: agent list instead of fixed-width 2D canvas */}
+          <div className="space-y-2 md:hidden">
+            <p className="px-1 text-[11px] text-slate-500">
+              모바일에서는 2D 캔버스 대신 에이전트 목록으로 표시됩니다. 카드를 눌러 선택하세요.
+            </p>
+            {agents.map((a) => (
+              <button
+                key={a.id}
+                type="button"
+                onClick={() => setSelectedAgentId(a.id)}
+                className={`flex w-full items-center justify-between gap-2 rounded-2xl border bg-white px-3.5 py-3 text-left shadow-sm ${
+                  selectedAgentId === a.id ? "border-[#2563EB] ring-2 ring-[#2563EB]/15" : "border-slate-200"
+                } ${a.enabled ? "" : "opacity-60"}`}
+              >
+                <span className="min-w-0">
+                  <span className="block truncate text-sm font-semibold text-slate-900">{a.name}</span>
+                  <span className="block truncate text-[11px] text-slate-500">{a.role}</span>
+                </span>
+                <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-700">
+                  {a.conn_type} · {a.status}
+                </span>
+              </button>
+            ))}
+          </div>
+
+          <div className="hidden md:block">
           <OfficeCanvas
             agents={agents}
             edges={edges}
@@ -1022,16 +1045,17 @@ export function OfficeCommandCenterView({
             onOpenAddAgent={(x, y) => {
               setPendingSlotPos({ x, y });
               setSubTab("agents");
+              setShowAddAgentModal(true);
             }}
-            onCopyBridgePrompt={(agent) => void handleCopyBridgeNodePrompt(agent)}
-            onOpenBridgeResult={(agent) => {
-              if (agent.preset_key) setHandoffSlug(normalizeBridgeSlug(agent.preset_key));
-              setSubTab("approvals");
+            onOpenDbBridge={(agent) => {
+              setDbBridgeSlug(normalizeBridgeSlug(agent.preset_key || agent.id));
+              setSubTab("db_bridge");
             }}
           />
+          </div>
 
           {selectedAgent && (
-            <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+            <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm max-md:sticky max-md:bottom-[calc(4.5rem+env(safe-area-inset-bottom))] max-md:z-20 max-md:shadow-lg">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-sm font-semibold text-slate-900">
@@ -1055,6 +1079,18 @@ export function OfficeCommandCenterView({
                   >
                     <Play className="h-3.5 w-3.5" /> 이 에이전트에게 지시
                   </button>
+                  {selectedIsDb && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDbBridgeSlug(normalizeBridgeSlug(selectedAgent.preset_key || selectedAgent.id));
+                        setSubTab("db_bridge");
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-[#2563EB] hover:bg-blue-100"
+                    >
+                      <Database className="h-3.5 w-3.5" /> DB 조회
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => void handleToggleAgent(selectedAgent)}
@@ -1064,6 +1100,11 @@ export function OfficeCommandCenterView({
                   </button>
                 </div>
               </div>
+              {selectedIsDb ? (
+                <p className="mt-3 rounded-xl bg-blue-50 px-3 py-2 font-mono text-[11px] text-blue-800">
+                  queue-db · role_tag=@{normalizeBridgeSlug(selectedAgent.preset_key || selectedAgent.id)} · 외부 에이전트가 DB에서 작업을 가져가 답변을 기록합니다.
+                </p>
+              ) : (
               <div className="mt-3 flex flex-wrap items-center gap-2">
                 <label className="text-xs font-medium text-slate-600">실행 엔드포인트:</label>
                 <input
@@ -1089,6 +1130,7 @@ export function OfficeCommandCenterView({
                   </button>
                 ))}
               </div>
+              )}
             </div>
           )}
         </div>
@@ -1107,12 +1149,12 @@ export function OfficeCommandCenterView({
                 value={taskTitle}
                 onChange={(e) => setTaskTitle(e.target.value)}
                 placeholder="작업 제목 (비우면 지시 앞부분 자동 사용)"
-                className="rounded-xl border border-slate-200 px-3 py-2 text-xs text-slate-900 focus:border-[#2563EB] focus:outline-none"
+                className="rounded-xl border border-slate-200 px-3 py-2 text-[16px] text-slate-900 focus:border-[#2563EB] focus:outline-none md:text-xs"
               />
               <select
                 value={taskAgentId}
                 onChange={(e) => setTaskAgentId(e.target.value)}
-                className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-[#2563EB] focus:outline-none"
+                className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-[16px] text-slate-900 focus:border-[#2563EB] focus:outline-none md:text-xs"
               >
                 <option value="">자동 배정 (peer://auto)</option>
                 {agents
@@ -1374,7 +1416,7 @@ export function OfficeCommandCenterView({
                         <span className="absolute -left-[17px] top-1 h-2 w-2 rounded-full bg-[#2563EB]" />
                         <div className="flex items-center justify-between gap-2">
                           <span className="font-mono text-[11px] font-semibold text-slate-700">{ev.state}</span>
-                          <span className="font-mono text-[10px] text-slate-400">
+                          <span className="font-mono text-[11px] text-slate-400">
                             {ev.created_at.slice(11, 19)}
                           </span>
                         </div>
@@ -1389,153 +1431,15 @@ export function OfficeCommandCenterView({
         </div>
       )}
 
-      {/* 3) APPROVALS & BRIDGE HANDOFF INBOX (Phase 3 + Phase 4) */}
+      {/* 3) APPROVALS (Pure HITL Queue — external agents sync automatically via DB 브릿지) */}
       {subTab === "approvals" && (
         <div className="space-y-4">
-          {/* Phase 4 External Bridge Quick Dispatch Bar */}
-          <form
-            onSubmit={handleCreateHandoff}
-            className="space-y-2.5 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700">
-                외부 에이전트 브릿지 핸드오프 (Phase 4 · 수동 복사 / 웹훅)
-              </h3>
-              <span className="text-[11px] text-amber-700">
-                전화·결제·예약·공공문서는 실행 전 반드시 인간 확인 · 비밀번호/쿠키 저장 금지
-              </span>
-            </div>
-            <div className="grid gap-2 md:grid-cols-4">
-              <select
-                value={handoffSlug}
-                onChange={(e) => setHandoffSlug(e.target.value)}
-                className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900"
-              >
-                <option value="pickle">피클 (브릿지 · 수동)</option>
-                <option value="adot_all">에이닷올 SKT (브릿지 · 수동)</option>
-                <option value="eum_cube">이음큐브 KT (브릿지 · 수동)</option>
-                <option value="instinct">인스팅트 (브릿지 · 수동)</option>
-                <option value="bird">버드 네이버 (커넥터 · 수동)</option>
-                <option value="muse">뮤즈 Meta (웹훅)</option>
-                <option value="manus">마누스 Manus (웹훅)</option>
-              </select>
-              <input
-                type="text"
-                value={handoffPrompt}
-                onChange={(e) => setHandoffPrompt(e.target.value)}
-                placeholder="외부 에이전트에 위임할 업무 (예: 내일 오후 2시 식당 4인 예약 가능 여부 확인)"
-                className="rounded-xl border border-slate-200 px-3 py-2 text-xs text-slate-900 md:col-span-2"
-              />
-              <button
-                type="submit"
-                disabled={creatingHandoff || !handoffPrompt.trim()}
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                {creatingHandoff ? "생성 중..." : "핸드오프 생성"}
-              </button>
-            </div>
-            {(handoffSlug === "muse" || handoffSlug === "manus") && (
-              <input
-                type="text"
-                value={handoffWebhookUrl}
-                onChange={(e) => setHandoffWebhookUrl(e.target.value)}
-                placeholder="(선택) 아웃바운드 웹훅 URL (비워두면 콜백 토큰만 발급)"
-                className="w-full rounded-xl border border-slate-200 px-3 py-1.5 font-mono text-xs text-slate-800"
-              />
-            )}
-          </form>
-
-          {/* Active External Bridge Handoffs */}
-          {activeHandoffs.length > 0 && (
-            <div className="space-y-3">
-              {activeHandoffs.map((h) => {
-                const isTimeout = h.status === "timeout";
-                const isCompleting = completingHandoffId === h.id;
-                return (
-                  <div
-                    key={h.id}
-                    className={`space-y-3 rounded-2xl border bg-white p-5 shadow-sm ${
-                      isTimeout ? "border-rose-300" : "border-blue-200"
-                    }`}
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="rounded-full bg-blue-50 px-2.5 py-0.5 text-xs font-semibold text-[#2563EB]">
-                          {h.adapter_type === "webhook"
-                            ? "웹훅"
-                            : h.adapter_type === "connector"
-                            ? "커넥터"
-                            : "브릿지"}
-                        </span>
-                        <span
-                          className={`rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold ${
-                            isTimeout
-                              ? "bg-rose-50 text-rose-700"
-                              : "bg-amber-50 text-[#D97706]"
-                          }`}
-                        >
-                          {h.status} · {h.handoff_mode}
-                        </span>
-                        <span className="text-sm font-bold text-slate-900">{h.display_name}</span>
-                        <span className="font-mono text-[11px] text-slate-400">
-                          {h.id} · 만료 {h.expires_at.slice(11, 16)}
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => void handleCopyArtifact(h.prompt_payload)}
-                          className="inline-flex items-center gap-1 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                        >
-                          <Copy className="h-3.5 w-3.5" /> 지시서 복사
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleCancelHandoff(h.id, h.display_name)}
-                          className="rounded-xl border border-slate-200 px-2.5 py-1.5 text-xs text-slate-500 hover:bg-rose-50 hover:text-rose-600"
-                        >
-                          취소
-                        </button>
-                      </div>
-                    </div>
-
-                    <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded-xl border border-slate-200 bg-[#FAF9F5] p-3 font-mono text-xs text-slate-700">
-                      {h.prompt_payload}
-                    </pre>
-
-                    <div className="flex flex-col gap-2 sm:flex-row">
-                      <textarea
-                        rows={2}
-                        value={handoffResults[h.id] ?? ""}
-                        onChange={(e) =>
-                          setHandoffResults((prev) => ({ ...prev, [h.id]: e.target.value }))
-                        }
-                        placeholder="외부 앱에서 실행한 결과를 여기에 붙여넣고 등록하면 Writer 최종 보고서로 자동 아카이브됩니다."
-                        className="flex-1 rounded-xl border border-slate-200 px-3 py-2 text-xs text-slate-900 focus:border-[#2563EB] focus:outline-none"
-                      />
-                      <button
-                        type="button"
-                        disabled={isCompleting}
-                        onClick={() => void handleCompleteHandoff(h.id)}
-                        className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-[#0D9488] px-4 py-2 text-xs font-semibold text-white hover:bg-teal-700 disabled:opacity-50"
-                      >
-                        <CheckCircle2 className="h-3.5 w-3.5" />
-                        {isCompleting ? "등록 중..." : "결과 등록"}
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-
-          {approvals.length === 0 && activeHandoffs.length === 0 ? (
+          {approvals.length === 0 ? (
             <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center">
               <CheckCircle2 className="mx-auto h-7 w-7 text-emerald-500" />
               <p className="mt-2 text-sm font-semibold text-slate-800">결재 대기 중인 항목이 없습니다</p>
               <p className="mt-1 text-xs text-slate-500">
-                고위험 액션 또는 HITL 결재 옵션을 켠 작업이 완료되면 체크포인트와 초안이 여기에 도착합니다.
+                고위험 액션 또는 HITL 결재 옵션을 켠 작업(내부 Peer·외부 DB브릿지 포함)이 완료되면 초안이 여기에 도착합니다.
               </p>
             </div>
           ) : (
@@ -1621,206 +1525,396 @@ export function OfficeCommandCenterView({
         </div>
       )}
 
-      {/* 4) AGENTS (13 Roles + 9 External Presets + Dynamic CRUD) */}
+      {/* 3.5) DB BRIDGE INSPECTOR (External AI DB Query & Live Queue) */}
+      {subTab === "db_bridge" && (
+        <DbBridgeView
+          agents={agents}
+          workOrders={workOrders}
+          queueStatusInfo={queueStatusInfo}
+          selectedSlug={dbBridgeSlug}
+          onSelectSlug={setDbBridgeSlug}
+          onOpenOrderDetails={(oid) => void handleOpenOrderDetails(oid)}
+          onRefresh={() => void loadAll()}
+          onNotify={onNotify}
+        />
+      )}
+
+      {/* 4) AGENTS (Redesigned Clean Management Layout) */}
       {subTab === "agents" && (
         <div className="space-y-4">
-          <form
-            onSubmit={handleCreateAgent}
-            className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm"
-          >
-            <div className="flex items-center justify-between">
-              <h2 className="text-sm font-bold text-slate-900">새 에이전트 배치</h2>
-              {pendingSlotPos && (
-                <span className="rounded-full bg-blue-50 px-2.5 py-0.5 font-mono text-[11px] text-[#2563EB]">
-                  슬롯 좌표 ({Math.round(pendingSlotPos.x)}, {Math.round(pendingSlotPos.y)})
-                </span>
-              )}
-            </div>
+          {/* Compact Top Summary + Filter + Search + Add CTA */}
+          {(() => {
+            const isDbBridgeAgent = (a: OfficeAgent) =>
+              a.conn_type === "DB브릿지" || a.conn_type === "브릿지" || a.conn_type === "커넥터";
+            const activeCnt = agents.filter((a) => a.enabled).length;
+            const dbCnt = agents.filter(isDbBridgeAgent).length;
+            const internalCnt = agents.length - dbCnt;
+            const filteredAgents = agents.filter((a) => {
+              if (agentFilter === "db_bridge" && !isDbBridgeAgent(a)) return false;
+              if (agentFilter === "internal" && isDbBridgeAgent(a)) return false;
+              if (agentFilter === "disabled" && a.enabled) return false;
+              const q = agentSearch.trim().toLowerCase();
+              if (q && !`${a.name} ${a.role} ${a.preset_key} ${a.conn_type} ${a.endpoint}`.toLowerCase().includes(q)) {
+                return false;
+              }
+              return true;
+            });
 
-            {/* 9 External Presets */}
-            <div>
-              <p className="mb-1.5 text-xs font-semibold text-slate-600">외부 / 내부 프리셋 (9종)</p>
-              <div className="flex flex-wrap gap-1.5">
-                {EXTERNAL_PRESETS.map((p) => (
-                  <button
-                    key={p.key}
-                    type="button"
-                    onClick={() => {
-                      setNewPresetKey(p.key);
-                      setNewConnType(p.connType);
-                      setNewEndpoint(p.defaultEndpoint);
-                      if (!newName.trim()) setNewName(`${p.name} · ${newRole}`);
-                    }}
-                    className={`rounded-full px-3 py-1 text-xs font-medium transition ${
-                      newPresetKey === p.key
-                        ? "bg-slate-900 text-white"
-                        : "border border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-400"
-                    }`}
-                  >
-                    {p.name}{" "}
-                    <span className="ml-1 opacity-70">{p.connType}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* 13 Role Templates */}
-            <div>
-              <p className="mb-1.5 text-xs font-semibold text-slate-600">역할 템플릿 (13종)</p>
-              <div className="flex flex-wrap gap-1.5">
-                {ROLE_TEMPLATES.map((rt) => (
-                  <button
-                    key={rt.key}
-                    type="button"
-                    onClick={() => {
-                      setNewRole(rt.role);
-                      setNewConnType(rt.defaultConn);
-                    }}
-                    title={rt.desc}
-                    className={`rounded-lg px-2.5 py-1 text-xs transition ${
-                      newRole === rt.role
-                        ? "bg-[#2563EB] font-semibold text-white"
-                        : "border border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
-                    }`}
-                  >
-                    {rt.role}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="grid gap-2 md:grid-cols-4">
-              <input
-                type="text"
-                value={newName}
-                onChange={(e) => setNewName(e.target.value)}
-                placeholder="에이전트 이름 (예: 리서치 담당)"
-                className="rounded-xl border border-slate-200 px-3 py-2 text-xs text-slate-900 focus:border-[#2563EB] focus:outline-none"
-              />
-              <select
-                value={newConnType}
-                onChange={(e) => setNewConnType(e.target.value as OfficeConnType)}
-                className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-[#2563EB] focus:outline-none"
-              >
-                {CONN_TYPES.map((ct) => (
-                  <option key={ct} value={ct}>
-                    연결 배지: {ct}
-                  </option>
-                ))}
-              </select>
-              <input
-                type="text"
-                value={newEndpoint}
-                onChange={(e) => setNewEndpoint(e.target.value)}
-                placeholder="peer://auto | peer://agy-1 | https://..."
-                className="rounded-xl border border-slate-200 px-3 py-2 font-mono text-xs text-slate-900 focus:border-[#2563EB] focus:outline-none"
-              />
-              <button
-                type="submit"
-                disabled={creatingAgent}
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                {creatingAgent ? "배치 중..." : "오피스에 추가"}
-              </button>
-            </div>
-          </form>
-
-          {/* Current deployed agents */}
-          <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-3">
-            {agents.map((a) => (
-              <div
-                key={a.id}
-                className="flex flex-col justify-between gap-2 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm"
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5">
-                      <span className="truncate text-sm font-semibold text-slate-900">{a.name}</span>
-                      <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-700">
-                        {a.conn_type}
-                      </span>
-                    </div>
-                    <p className="text-xs text-slate-500">
-                      {a.role} {a.preset_key ? `· preset:${a.preset_key}` : ""}
-                    </p>
-                    <p className="mt-1 truncate font-mono text-[11px] text-slate-400">
-                      {a.endpoint || "(시뮬레이터 폴백)"}
-                    </p>
+            return (
+              <>
+                <div className="flex flex-col gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm md:flex-row md:items-center md:justify-between">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(
+                      [
+                        { id: "all", label: `전체 ${agents.length}` },
+                        { id: "db_bridge", label: `DB브릿지 ${dbCnt}` },
+                        { id: "internal", label: `내부 MCP/A2A ${internalCnt}` },
+                        { id: "disabled", label: `비활성 ${agents.length - activeCnt}` },
+                      ] as const
+                    ).map((chip) => (
+                      <button
+                        key={chip.id}
+                        type="button"
+                        onClick={() => setAgentFilter(chip.id)}
+                        className={`rounded-full px-3 py-1.5 text-xs font-semibold transition ${
+                          agentFilter === chip.id
+                            ? "bg-slate-900 text-white"
+                            : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                        }`}
+                      >
+                        {chip.label}
+                      </button>
+                    ))}
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => void handleRemoveAgent(a.id)}
-                    className="rounded-lg p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                    title="삭제"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-                {/* Daily quota gauge */}
-                {(() => {
-                  const u = usageByAgentId.get(a.id);
-                  if (!u) return null;
-                  const barColor =
-                    u.usage_pct >= 100
-                      ? "#DC2626"
-                      : u.usage_pct >= 80
-                      ? "#D97706"
-                      : "#0D9488";
-                  return (
-                    <div className="space-y-1 pt-1">
-                      <div className="flex items-center justify-between text-[11px] text-slate-500">
-                        <span>일일 한도 (동시성 {u.max_concurrency})</span>
-                        <span className="font-mono tabular-nums">
-                          {u.tokens_used.toLocaleString()} / {u.daily_token_limit.toLocaleString()} tok ({u.usage_pct}%)
-                        </span>
-                      </div>
-                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
-                        <div
-                          className="h-full rounded-full transition-all"
-                          style={{ width: `${Math.min(100, u.usage_pct)}%`, backgroundColor: barColor }}
-                        />
-                      </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="relative flex-1 sm:w-56 sm:flex-none">
+                      <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                      <input
+                        type="text"
+                        value={agentSearch}
+                        onChange={(e) => setAgentSearch(e.target.value)}
+                        placeholder="이름 · 역할 · 연결 검색"
+                        className="w-full rounded-xl border border-slate-200 py-1.5 pl-8 pr-3 text-[16px] outline-none focus:border-[#2563EB] md:text-xs"
+                      />
                     </div>
-                  );
-                })()}
-                <div className="flex items-center justify-between border-t border-slate-100 pt-2">
-                  <span className="text-[11px] text-slate-500">상태: {a.status}</span>
-                  <div className="flex items-center gap-1.5">
                     <button
                       type="button"
                       onClick={() => {
-                        const u = usageByAgentId.get(a.id);
-                        setQuotaModal({
-                          agentId: a.id,
-                          agentName: a.name,
-                          maxConcurrency: u?.max_concurrency ?? 2,
-                          dailyTokenLimit: u?.daily_token_limit ?? 200000,
-                          runTokenLimit: 40000,
-                          dailyCostLimitUsd: u?.daily_cost_limit_usd ?? 5.0,
-                        });
+                        setPendingSlotPos(null);
+                        setShowAddAgentModal(true);
                       }}
-                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50"
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[#2563EB] px-3.5 py-2 text-xs font-semibold text-white shadow-sm hover:bg-blue-700"
                     >
-                      한도 설정
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleToggleAgent(a)}
-                      className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
-                        a.enabled
-                          ? "bg-teal-50 text-[#0D9488] hover:bg-teal-100"
-                          : "bg-slate-100 text-slate-500 hover:bg-slate-200"
-                      }`}
-                    >
-                      <SlidersHorizontal className="h-3 w-3" />
-                      {a.enabled ? "ON" : "OFF"}
+                      <Plus className="h-3.5 w-3.5" /> 새 에이전트 추가
                     </button>
                   </div>
                 </div>
+
+                {filteredAgents.length === 0 ? (
+                  <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center text-xs text-slate-500">
+                    조건에 맞는 에이전트가 없습니다. 우측 상단 <b>+ 새 에이전트 추가</b> 버튼으로 배치해 보세요.
+                  </div>
+                ) : (
+                  <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+                    {filteredAgents.map((a) => {
+                      const isDb = isDbBridgeAgent(a);
+                      const slug = normalizeBridgeSlug(a.preset_key || a.id);
+                      const u = usageByAgentId.get(a.id);
+                      const barColor =
+                        !u ? "#0D9488" : u.usage_pct >= 100 ? "#DC2626" : u.usage_pct >= 80 ? "#D97706" : "#0D9488";
+                      const connBadgeStyle = isDb
+                        ? "bg-blue-50 text-[#2563EB] ring-1 ring-blue-200"
+                        : a.conn_type === "MCP"
+                        ? "bg-teal-50 text-[#0D9488] ring-1 ring-teal-200"
+                        : "bg-violet-50 text-violet-700 ring-1 ring-violet-200";
+
+                      return (
+                        <div
+                          key={a.id}
+                          className={`flex flex-col justify-between gap-3 rounded-2xl border bg-white p-4 shadow-sm transition ${
+                            a.enabled ? "border-slate-200 hover:border-slate-300" : "border-slate-200/70 opacity-65"
+                          }`}
+                        >
+                          {/* Header */}
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span
+                                  className={`h-2 w-2 shrink-0 rounded-full ${
+                                    !a.enabled
+                                      ? "bg-slate-300"
+                                      : a.status === "working"
+                                      ? "bg-teal-500"
+                                      : a.status === "failed"
+                                      ? "bg-rose-500"
+                                      : "bg-emerald-500"
+                                  }`}
+                                />
+                                <h3 className="truncate text-sm font-bold text-slate-900">{a.name}</h3>
+                                <span className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${connBadgeStyle}`}>
+                                  {isDb ? "DB브릿지" : a.conn_type}
+                                </span>
+                              </div>
+                              <p className="mt-1 text-xs font-medium text-slate-600">{a.role}</p>
+                              <p className="mt-0.5 truncate font-mono text-[11px] text-slate-400">
+                                {isDb ? `queue-db · role_tag=@${slug}` : a.endpoint || "peer://auto"}
+                              </p>
+                            </div>
+
+                            <div className="flex shrink-0 items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => void handleToggleAgent(a)}
+                                className={`rounded-full px-2.5 py-1 text-[11px] font-bold transition ${
+                                  a.enabled
+                                    ? "bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
+                                    : "bg-slate-100 text-slate-500 hover:bg-slate-200"
+                                }`}
+                              >
+                                {a.enabled ? "ON" : "OFF"}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleRemoveAgent(a.id)}
+                                className="rounded-lg p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                                title="삭제"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Daily Quota Bar */}
+                          {u && (
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between text-[11px] text-slate-500">
+                                <span>일일 한도 · 동시성 {u.max_concurrency}</span>
+                                <span className="font-mono tabular-nums">
+                                  {u.tokens_used.toLocaleString()} / {u.daily_token_limit.toLocaleString()} ({u.usage_pct}%)
+                                </span>
+                              </div>
+                              <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
+                                <div
+                                  className="h-full rounded-full transition-all"
+                                  style={{ width: `${Math.min(100, u.usage_pct)}%`, backgroundColor: barColor }}
+                                />
+                              </div>
+                            </div>
+                          )}
+
+                          {/* Quick Action Footer */}
+                          <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-slate-100 pt-2.5">
+                            <span className="font-mono text-[11px] text-slate-400">상태: {a.status}</span>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setTaskAgentId(a.id);
+                                  setSubTab("tasks");
+                                }}
+                                className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-slate-800"
+                              >
+                                <Play className="h-3 w-3" /> 지시
+                              </button>
+                              {isDb && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setDbBridgeSlug(slug);
+                                    setSubTab("db_bridge");
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-semibold text-[#2563EB] hover:bg-blue-100"
+                                >
+                                  <Database className="h-3 w-3" /> DB 조회
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setQuotaModal({
+                                    agentId: a.id,
+                                    agentName: a.name,
+                                    maxConcurrency: u?.max_concurrency ?? 2,
+                                    dailyTokenLimit: u?.daily_token_limit ?? 200000,
+                                    runTokenLimit: 40000,
+                                    dailyCostLimitUsd: u?.daily_cost_limit_usd ?? 5.0,
+                                  });
+                                }}
+                                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50"
+                              >
+                                <SlidersHorizontal className="h-3 w-3" /> 한도
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </>
+            );
+          })()}
+
+          {/* Add New Agent Modal (replaces bulky inline form) */}
+          <Modal
+            open={showAddAgentModal}
+            title="새 에이전트 배치"
+            titleExtra={
+              pendingSlotPos ? (
+                <span className="rounded-full bg-blue-50 px-2 py-0.5 font-mono text-[11px] text-[#2563EB]">
+                  좌표 ({Math.round(pendingSlotPos.x)}, {Math.round(pendingSlotPos.y)})
+                </span>
+              ) : undefined
+            }
+            onClose={() => setShowAddAgentModal(false)}
+            maxWidth="lg"
+            disableClose={creatingAgent}
+          >
+            <form onSubmit={handleCreateAgent} className="space-y-4">
+              {/* Step 1: Presets grouped cleanly */}
+              <div className="space-y-2">
+                <p className="text-xs font-bold text-slate-700">1. 연결 프리셋 선택</p>
+                <div className="space-y-2">
+                  <div>
+                    <span className="mb-1 block text-[11px] font-medium text-[#2563EB]">외부 AI (DB브릿지 · 자동 큐 연동)</span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {EXTERNAL_PRESETS.filter((p) => p.connType === "DB브릿지").map((p) => (
+                        <button
+                          key={p.key}
+                          type="button"
+                          onClick={() => {
+                            setNewPresetKey(p.key);
+                            setNewConnType("DB브릿지");
+                            setNewEndpoint(p.defaultEndpoint);
+                            setNewName(`${p.name} · ${newRole}`);
+                          }}
+                          className={`rounded-full px-3 py-1.5 text-xs font-semibold transition ${
+                            newPresetKey === p.key
+                              ? "bg-[#2563EB] text-white shadow-sm"
+                              : "border border-blue-200 bg-blue-50/60 text-blue-800 hover:bg-blue-100"
+                          }`}
+                        >
+                          {p.name}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div>
+                    <span className="mb-1 block text-[11px] font-medium text-teal-700">내부 에이전트 (OAuth Direct Peer / 커스텀 A2A)</span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {EXTERNAL_PRESETS.filter((p) => p.connType !== "DB브릿지").map((p) => (
+                        <button
+                          key={p.key}
+                          type="button"
+                          onClick={() => {
+                            setNewPresetKey(p.key);
+                            setNewConnType(p.connType);
+                            setNewEndpoint(p.defaultEndpoint);
+                            setNewName(`${p.name} · ${newRole}`);
+                          }}
+                          className={`rounded-full px-3 py-1.5 text-xs font-semibold transition ${
+                            newPresetKey === p.key
+                              ? "bg-slate-900 text-white shadow-sm"
+                              : "border border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-400"
+                          }`}
+                        >
+                          {p.name} <span className="opacity-70">{p.connType}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
               </div>
-            ))}
-          </div>
+
+              {/* Step 2: Role Templates (does NOT clobber DB브릿지 conn_type!) */}
+              <div className="space-y-1.5">
+                <p className="text-xs font-bold text-slate-700">2. 역할 템플릿 (13종)</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {ROLE_TEMPLATES.map((rt) => (
+                    <button
+                      key={rt.key}
+                      type="button"
+                      onClick={() => {
+                        setNewRole(rt.role);
+                        if (newConnType !== "DB브릿지") {
+                          setNewConnType(rt.defaultConn);
+                        }
+                      }}
+                      title={rt.desc}
+                      className={`rounded-lg px-2.5 py-1 text-xs transition ${
+                        newRole === rt.role
+                          ? "bg-slate-900 font-semibold text-white"
+                          : "border border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+                      }`}
+                    >
+                      {rt.role}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Step 3: Details */}
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <label className="text-[11px] font-medium text-slate-600">에이전트 이름</label>
+                  <input
+                    type="text"
+                    value={newName}
+                    onChange={(e) => setNewName(e.target.value)}
+                    placeholder="예: 피클 예약 담당"
+                    className="w-full rounded-xl border border-slate-200 px-3 py-2 text-[16px] text-slate-900 focus:border-[#2563EB] focus:outline-none md:text-xs"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[11px] font-medium text-slate-600">연결 방식</label>
+                  <select
+                    value={newConnType}
+                    onChange={(e) => setNewConnType(e.target.value as OfficeConnType)}
+                    className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-[#2563EB] focus:outline-none"
+                  >
+                    {CONN_TYPES.map((ct) => (
+                      <option key={ct} value={ct}>
+                        {ct}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium text-slate-600">
+                  {newConnType === "DB브릿지" ? "DB 브릿지 식별 경로 (queue-db role_tag)" : "실행 엔드포인트"}
+                </label>
+                <input
+                  type="text"
+                  value={newEndpoint}
+                  onChange={(e) => setNewEndpoint(e.target.value)}
+                  placeholder={newConnType === "DB브릿지" ? "db-bridge://pickle" : "peer://auto | peer://agy-1 | https://..."}
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2 font-mono text-[16px] text-slate-900 focus:border-[#2563EB] focus:outline-none md:text-xs"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 border-t border-slate-100 pt-3">
+                <button
+                  type="button"
+                  disabled={creatingAgent}
+                  onClick={() => setShowAddAgentModal(false)}
+                  className="rounded-xl border border-slate-200 px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  취소
+                </button>
+                <button
+                  type="submit"
+                  disabled={creatingAgent}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  {creatingAgent ? "배치 중..." : "오피스에 추가"}
+                </button>
+              </div>
+            </form>
+          </Modal>
         </div>
       )}
 
@@ -1847,12 +1941,12 @@ export function OfficeCommandCenterView({
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="truncate text-sm font-semibold text-slate-900">{art.title}</span>
-                      <span className="font-mono text-[10px] text-slate-400">{art.id}</span>
+                      <span className="font-mono text-[11px] text-slate-400">{art.id}</span>
                     </div>
                     <p className="mt-1 text-xs text-slate-500">
                       {ag ? ag.name : "에이전트"} · task {art.task_id}
                     </p>
-                    <p className="mt-0.5 font-mono text-[10px] text-slate-400">{art.created_at}</p>
+                    <p className="mt-0.5 font-mono text-[11px] text-slate-400">{art.created_at}</p>
                   </button>
                 );
               })
@@ -1960,14 +2054,20 @@ export function OfficeCommandCenterView({
             </form>
           )}
 
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-          {/* Create Work Order Form */}
+          <div className="space-y-4">
+          {/* Create Work Order Form (modal) */}
+          <Modal
+            open={showQueueForm}
+            title="표준 작업지시서 등록"
+            onClose={() => setShowQueueForm(false)}
+            maxWidth="lg"
+            disableClose={creatingOrder}
+          >
           <form
             onSubmit={handleCreateWorkOrder}
-            className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm"
+            className="space-y-3"
           >
             <div>
-              <h2 className="text-sm font-bold text-slate-900">표준 작업지시서 등록</h2>
               <p className="mt-0.5 text-[11px] text-slate-500">
                 모든 에이전트(agy-1/2/3·외부 봇·웹훅)가 <code className="rounded bg-slate-100 px-1">POST /api/queue/claim</code> 또는{" "}
                 <code className="rounded bg-slate-100 px-1">/workspace/_queue/</code>로 동일하게 가져가 처리합니다.
@@ -1982,7 +2082,7 @@ export function OfficeCommandCenterView({
                 value={qoTitle}
                 onChange={(e) => setQoTitle(e.target.value)}
                 placeholder="예: 경쟁사 가격표 조사 및 요약"
-                className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs outline-none focus:border-[#2563EB]"
+                className="w-full rounded-xl border border-slate-200 px-3 py-2 text-[16px] outline-none focus:border-[#2563EB] md:text-xs"
               />
             </div>
 
@@ -2096,9 +2196,10 @@ export function OfficeCommandCenterView({
               {creatingOrder ? "등록 중..." : "공용 큐에 작업지시서 등록"}
             </button>
           </form>
+          </Modal>
 
           {/* Work Order List */}
-          <div className="space-y-3 lg:col-span-2">
+          <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-white px-3.5 py-2.5 shadow-sm">
               <div className="flex flex-wrap items-center gap-1.5">
                 {(["all", "pending", "blocked", "working", "review_pending", "completed", "failed", "dead", "cancelled"] as const).map((st) => (
@@ -2117,9 +2218,16 @@ export function OfficeCommandCenterView({
                 ))}
               </div>
               <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowQueueForm(true)}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"
+                >
+                  <Plus className="h-3.5 w-3.5" /> 작업지시서 등록
+                </button>
                 {queueStatusInfo && (
                   <span
-                    className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                    className={`rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold ${
                       queueStatusInfo.backend === "postgresql"
                         ? "bg-emerald-50 text-emerald-700"
                         : "bg-slate-100 text-slate-600"
@@ -2128,7 +2236,7 @@ export function OfficeCommandCenterView({
                     DB: {queueStatusInfo.backend === "postgresql" ? "PostgreSQL (7테이블)" : "SQLite queue.db (7테이블)"}
                   </span>
                 )}
-                <span className="font-mono text-[10px] text-slate-400">
+                <span className="font-mono text-[11px] text-slate-400">
                   파일 미러: /workspace/_queue/&#123;inbox,working,done,dead&#125;
                 </span>
               </div>
@@ -2154,20 +2262,20 @@ export function OfficeCommandCenterView({
                         <div className="flex flex-wrap items-start justify-between gap-2">
                           <div className="min-w-0 flex-1">
                             <div className="flex flex-wrap items-center gap-1.5">
-                              <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${st.badge}`}>
+                              <span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${st.badge}`}>
                                 {st.label}
                               </span>
-                              <span className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${tier.badge}`}>
+                              <span className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${tier.badge}`}>
                                 {tier.label}
                               </span>
-                              <span className="rounded-full bg-slate-100 px-2 py-0.5 font-mono text-[10px] text-slate-600">
+                              <span className="rounded-full bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-600">
                                 @{order.role_tag}
                               </span>
-                              <span className="font-mono text-[10px] text-slate-400">
+                              <span className="font-mono text-[11px] text-slate-400">
                                 {order.id} · P{order.priority}
                               </span>
                               {order.retry_count > 0 && (
-                                <span className="rounded-full bg-amber-50 px-2 py-0.5 font-mono text-[10px] text-amber-700">
+                                <span className="rounded-full bg-amber-50 px-2 py-0.5 font-mono text-[11px] text-amber-700">
                                   재시도 {order.retry_count}/{order.max_retries}
                                 </span>
                               )}
@@ -2225,7 +2333,7 @@ export function OfficeCommandCenterView({
                             <span className="text-emerald-700">결과: {order.result_markdown.slice(0, 100)}</span>
                           )}
                           {order.output_file_path && (
-                            <span className="font-mono text-[10px] text-slate-600">산출물: {order.output_file_path}</span>
+                            <span className="font-mono text-[11px] text-slate-600">산출물: {order.output_file_path}</span>
                           )}
                           {order.last_error && (
                             <span className="text-rose-600">사유: {order.last_error}</span>
@@ -2240,6 +2348,8 @@ export function OfficeCommandCenterView({
           </div>
         </div>
       )}
+
+      </div>
 
       {/* Agent Quota Editor Modal (FEAT-06) */}
       <Modal
@@ -2335,11 +2445,11 @@ export function OfficeCommandCenterView({
               <div key={ver.id || ver.version_no} className="rounded-xl border border-slate-200 bg-slate-50/60 p-3.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 text-xs">
-                    <span className="rounded-full bg-slate-900 px-2 py-0.5 font-mono text-[10px] font-semibold text-white">
+                    <span className="rounded-full bg-slate-900 px-2 py-0.5 font-mono text-[11px] font-semibold text-white">
                       v{ver.version_no}
                     </span>
                     <span className="font-semibold text-slate-800">{ver.note || "스냅샷"}</span>
-                    <span className="font-mono text-[10px] text-slate-400">{ver.created_at}</span>
+                    <span className="font-mono text-[11px] text-slate-400">{ver.created_at}</span>
                   </div>
                   {ver.id > 0 && (
                     <button
@@ -2457,7 +2567,7 @@ export function OfficeCommandCenterView({
                       <span className="text-slate-600">
                         {att.status} {att.error_message ? `· ${att.error_message}` : ""}
                       </span>
-                      <span className="font-mono text-[10px] text-slate-400">{att.started_at}</span>
+                      <span className="font-mono text-[11px] text-slate-400">{att.started_at}</span>
                     </div>
                   ))}
                 </div>
@@ -2474,7 +2584,7 @@ export function OfficeCommandCenterView({
                     <div key={ev.id} className="flex items-center justify-between gap-2 border-b border-slate-100 pb-1 last:border-0">
                       <span className="font-mono font-semibold text-slate-700">{ev.event_type}</span>
                       <span className="truncate text-slate-500">{ev.actor}</span>
-                      <span className="font-mono text-[10px] text-slate-400">{ev.created_at}</span>
+                      <span className="font-mono text-[11px] text-slate-400">{ev.created_at}</span>
                     </div>
                   ))}
                 </div>

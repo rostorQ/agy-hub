@@ -32,18 +32,18 @@ export const ROLE_TEMPLATES: RoleTemplate[] = [
 ];
 
 export const EXTERNAL_PRESETS: ExternalPreset[] = [
-  { key: "pickle", name: "피클", connType: "브릿지", defaultEndpoint: "", desc: "전화·예약·일정 조율 (수동 브릿지)" },
-  { key: "muse", name: "뮤즈", connType: "브릿지", defaultEndpoint: "", desc: "Zapier·외부 앱 커넥터·백그라운드 VM (웹훅)" },
-  { key: "bird", name: "버드", connType: "커넥터", defaultEndpoint: "", desc: "네이버 쇼핑·예약·지도·캘린더·메일" },
-  { key: "adot_all", name: "에이닷올", connType: "브릿지", defaultEndpoint: "", desc: "전화 대신 걸기·공공 증명서·KTX (수동 브릿지)" },
-  { key: "eum_cube", name: "이음큐브", connType: "브릿지", defaultEndpoint: "", desc: "혜택알리미·생활정보 조회 (수동 브릿지)" },
-  { key: "instinct", name: "인스팅트", connType: "브릿지", defaultEndpoint: "", desc: "문자·전화 선제 대행 (수동 브릿지)" },
-  { key: "manus", name: "마누스", connType: "브릿지", defaultEndpoint: "", desc: "클라우드 자율 실행·예약/트리거 (웹훅)" },
+  { key: "pickle", name: "피클", connType: "DB브릿지", defaultEndpoint: "db-bridge://pickle", desc: "전화·예약·일정 조율 (queue-db @pickle)" },
+  { key: "muse", name: "뮤즈", connType: "DB브릿지", defaultEndpoint: "db-bridge://muse", desc: "Zapier·외부 앱 커넥터·백그라운드 VM (queue-db @muse)" },
+  { key: "bird", name: "버드", connType: "DB브릿지", defaultEndpoint: "db-bridge://bird", desc: "네이버 쇼핑·예약·지도·캘린더·메일 (queue-db @bird)" },
+  { key: "adot_all", name: "에이닷올", connType: "DB브릿지", defaultEndpoint: "db-bridge://adot_all", desc: "전화 대신 걸기·공공 증명서·KTX (queue-db @adot_all)" },
+  { key: "eum_cube", name: "이음큐브", connType: "DB브릿지", defaultEndpoint: "db-bridge://eum_cube", desc: "혜택알리미·생활정보 조회 (queue-db @eum_cube)" },
+  { key: "instinct", name: "인스팅트", connType: "DB브릿지", defaultEndpoint: "db-bridge://instinct", desc: "문자·전화 선제 대행 (queue-db @instinct)" },
+  { key: "manus", name: "마누스", connType: "DB브릿지", defaultEndpoint: "db-bridge://manus", desc: "클라우드 자율 실행·예약/트리거 (queue-db @manus)" },
   { key: "gemini", name: "Gemini", connType: "MCP", defaultEndpoint: "peer://auto", desc: "내부 agy-1/2/3 Direct Peer 자동 라우팅" },
   { key: "custom", name: "커스텀 A2A/MCP", connType: "A2A", defaultEndpoint: "peer://agy-1", desc: "직접 지정하는 내부 Peer 또는 외부 A2A/MCP URL" },
 ];
 
-export const CONN_TYPES: OfficeConnType[] = ["A2A", "MCP", "브릿지", "커넥터"];
+export const CONN_TYPES: OfficeConnType[] = ["DB브릿지", "MCP", "A2A"];
 
 export const PEER_QUICK_ENDPOINTS = [
   { label: "자동 선택 (최고 쿼터)", value: "peer://auto" },
