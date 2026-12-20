@@ -481,6 +481,14 @@ export function bulkDeleteMessages(
   });
 }
 
+export function deleteMessagesByTopic(
+  topicSlug: string
+): Promise<{ deleted: number; topic_slug: string }> {
+  return requestJson(`/api/messages/by-topic/${encodeURIComponent(topicSlug)}`, {
+    method: "DELETE",
+  });
+}
+
 export function bulkArchiveMessages(
   ids: number[],
   isArchived = true
@@ -844,72 +852,6 @@ export function bulkDeleteAgyJobs(payload: {
   worker?: string;
 }): Promise<{ deleted: number }> {
   return requestJson("/api/agy/jobs/bulk-delete", {
-    method: "POST",
-    body: JSON.stringify(payload),
-  });
-}
-
-// ---- Host Ops Commands (Delete-blocked) ----
-export interface OpsAgentInfo {
-  agent_id: string;
-  display_name?: string;
-  hostname: string;
-  workdir: string;
-  agent_url?: string;
-  mode?: "direct" | "poll";
-  last_seen_at: string;
-  online: boolean;
-}
-
-export interface OpsCommandItem {
-  id: number;
-  agent_id?: string;
-  command: string;
-  workdir: string;
-  requested_by: string;
-  status: "queued" | "running" | "done" | "failed" | "blocked";
-  exit_code: number | null;
-  stdout: string;
-  stderr: string;
-  created_at: string;
-  started_at: string | null;
-  finished_at: string | null;
-}
-
-export function listOpsCommands(
-  limit = 20,
-  signal?: AbortSignal
-): Promise<{ agent_online: boolean; agents: OpsAgentInfo[]; items: OpsCommandItem[] }> {
-  return requestJson(`/api/ops/commands?limit=${limit}`, { signal });
-}
-
-export function registerOpsAgent(payload: {
-  agent_id: string;
-  display_name?: string;
-  agent_url: string;
-  agent_token: string;
-  workdir?: string;
-}): Promise<OpsAgentInfo & { ok: boolean }> {
-  return requestJson("/api/ops/agents", {
-    method: "POST",
-    body: JSON.stringify(payload),
-  });
-}
-
-export function deleteOpsAgent(agentId: string): Promise<{ deleted: boolean; agent_id: string }> {
-  return requestJson(`/api/ops/agents/${encodeURIComponent(agentId)}`, {
-    method: "DELETE",
-  });
-}
-
-export function execOpsCommand(payload: {
-  command: string;
-  agent_id?: string;
-  workdir?: string;
-  wait?: boolean;
-  timeout?: number;
-}): Promise<OpsCommandItem> {
-  return requestJson("/api/ops/exec", {
     method: "POST",
     body: JSON.stringify(payload),
   });

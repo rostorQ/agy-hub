@@ -40,6 +40,7 @@ import {
   bulkMarkMessagesRead,
   createTopic,
   deleteMessage,
+  deleteMessagesByTopic,
   getMessage,
   isAbortError,
   listMessages,
@@ -261,6 +262,7 @@ export function FeedView({
   const [compError, setCompError] = useState<string | null>(null);
 
   const [showTopicModal, setShowTopicModal] = useState(false);
+  const [deletingAgyAll, setDeletingAgyAll] = useState(false);
   const [newSlug, setNewSlug] = useState("");
   const [newName, setNewName] = useState("");
   const [slugTouched, setSlugTouched] = useState(false);
@@ -793,6 +795,39 @@ export function FeedView({
     }
   };
 
+  const handleDeleteAgyAll = async () => {
+    if (deletingAgyAll) return;
+    const agyTopic = topics.find((t) => t.slug.toLowerCase() === "agy");
+    const agyCount = agyTopic?.total_count ?? 0;
+    const ok = await confirmAction({
+      title: "Agy 알림 전체 삭제",
+      message:
+        agyCount > 0
+          ? `알림함에 도착한 Agy 토픽 알림 ${agyCount}건을 모두 영구 삭제할까요?`
+          : "알림함에 도착한 Agy 토픽 알림을 모두 영구 삭제할까요?",
+      confirmLabel: "전체 삭제",
+      danger: true,
+    });
+    if (!ok) return;
+    setDeletingAgyAll(true);
+    setFeedError(null);
+    try {
+      const res = await deleteMessagesByTopic("agy");
+      if (selectedMsg?.topic_slug.toLowerCase() === "agy") {
+        closeDetailMessage();
+      }
+      onTopicsChanged();
+      await loadMessages();
+      onNotify("Agy 알림 전체 삭제됨", `총 ${res.deleted}건이 삭제되었습니다.`);
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : "Agy 알림 삭제에 실패했습니다.";
+      setFeedError(errMsg);
+      onNotify("Agy 알림 삭제 실패", errMsg, "error");
+    } finally {
+      setDeletingAgyAll(false);
+    }
+  };
+
   const handleDelete = async (msg: PushMessage) => {
     if (busyMessageIdsRef.current.has(msg.id)) return;
     const ok = await confirmAction({
@@ -1239,6 +1274,25 @@ export function FeedView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {(selectedTopic === "all" || selectedTopic === "agy") && (
+            <Button
+              variant="danger"
+              disabled={deletingAgyAll || (topics.find((t) => t.slug.toLowerCase() === "agy")?.total_count ?? 0) === 0}
+              loading={deletingAgyAll}
+              onClick={() => void handleDeleteAgyAll()}
+              className="tabular-nums"
+              title="Agy 토픽으로 도착한 알림을 모두 삭제합니다"
+            >
+              {!deletingAgyAll && <Trash2 className="h-3.5 w-3.5" />}
+              {deletingAgyAll
+                ? "삭제 중..."
+                : `Agy 전체 삭제${
+                    (topics.find((t) => t.slug.toLowerCase() === "agy")?.total_count ?? 0) > 0
+                      ? ` (${topics.find((t) => t.slug.toLowerCase() === "agy")?.total_count})`
+                      : ""
+                  }`}
+            </Button>
+          )}
           <Button
             variant="secondary"
             disabled={unreadBadgeCount === 0 || markingAllRead}
@@ -1385,6 +1439,18 @@ export function FeedView({
                 </span>
               </div>
               <div className="flex items-center gap-1.5">
+                {(selectedTopic === "all" || selectedTopic === "agy") &&
+                  (topics.find((t) => t.slug.toLowerCase() === "agy")?.total_count ?? 0) > 0 && (
+                    <button
+                      type="button"
+                      disabled={deletingAgyAll}
+                      onClick={() => void handleDeleteAgyAll()}
+                      className="inline-flex h-7 items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2 text-2xs font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50 md:hidden"
+                      title="Agy 토픽 알림 전체 삭제"
+                    >
+                      <Trash2 className="h-3 w-3" /> Agy 비우기
+                    </button>
+                  )}
                 <Button
                   variant="secondary"
                   size="xs"
@@ -1453,6 +1519,18 @@ export function FeedView({
                 )}
               </div>
               <div className="flex items-center gap-1.5">
+                {(selectedTopic === "all" || selectedTopic === "agy") &&
+                  (topics.find((t) => t.slug.toLowerCase() === "agy")?.total_count ?? 0) > 0 && (
+                    <button
+                      type="button"
+                      disabled={deletingAgyAll}
+                      onClick={() => void handleDeleteAgyAll()}
+                      className="inline-flex h-7 items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2 text-2xs font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50 md:hidden"
+                      title="Agy 토픽 알림 전체 삭제"
+                    >
+                      <Trash2 className="h-3 w-3" /> Agy 비우기
+                    </button>
+                  )}
                 {loading ? (
                   <span className="text-2xs text-slate-500">동기화 중...</span>
                 ) : (

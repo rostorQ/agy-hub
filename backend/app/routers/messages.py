@@ -565,6 +565,19 @@ async def bulk_archive_messages(payload: BulkArchiveRequest) -> dict:
     return {"updated": updated_count, "ids": unique_ids}
 
 
+@router.delete("/messages/by-topic/{topic_slug}", dependencies=[Depends(require_auth)])
+async def delete_messages_by_topic(topic_slug: str) -> dict:
+    clean_slug = (topic_slug or "").strip().lower()
+    if not clean_slug:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="삭제할 토픽이 비어 있습니다.")
+    async with get_db() as db:
+        cur = await db.execute("DELETE FROM messages WHERE LOWER(topic_slug) = ?", (clean_slug,))
+        deleted_count = cur.rowcount
+        await db.commit()
+    await broker.publish("message.deleted", {"topic_slug": clean_slug, "count": deleted_count})
+    return {"deleted": deleted_count, "topic_slug": clean_slug}
+
+
 @router.delete("/messages/{message_id}", dependencies=[Depends(require_auth)])
 async def delete_message(message_id: int) -> dict:
     async with get_db() as db:

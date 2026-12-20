@@ -53,6 +53,7 @@ import {
   ROLE_TEMPLATES,
 } from "../lib/officePresets";
 import { confirmAction } from "../lib/confirm";
+import { AgentLogo } from "./office/AgentLogo";
 import { DbBridgeView } from "./office/DbBridgeView";
 import { OfficeCanvas } from "./office/OfficeCanvas";
 import { RichBody } from "./RichBody";
@@ -1078,9 +1079,18 @@ export function OfficeCommandCenterView({
                   selectedAgentId === a.id ? "border-[#2563EB] ring-2 ring-[#2563EB]/15" : "border-slate-200"
                 } ${a.enabled ? "" : "opacity-60"}`}
               >
-                <span className="min-w-0">
-                  <span className="block truncate text-sm font-semibold text-slate-900">{a.name}</span>
-                  <span className="block truncate text-[11px] text-slate-500">{a.role}</span>
+                <span className="flex min-w-0 items-center gap-2.5">
+                  <AgentLogo
+                    presetKey={a.preset_key}
+                    connType={a.conn_type}
+                    endpoint={a.endpoint}
+                    name={a.name}
+                    size="md"
+                  />
+                  <span className="min-w-0">
+                    <span className="block truncate text-sm font-semibold text-slate-900">{a.name}</span>
+                    <span className="block truncate text-[11px] text-slate-500">{a.role}</span>
+                  </span>
                 </span>
                 <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-700">
                   {a.conn_type} · {a.status}
@@ -1114,16 +1124,25 @@ export function OfficeCommandCenterView({
           {selectedAgent && (
             <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm max-md:sticky max-md:bottom-[calc(4.5rem+env(safe-area-inset-bottom))] max-md:z-20 max-md:shadow-lg">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h3 className="text-sm font-semibold text-slate-900">
-                    {selectedAgent.name}{" "}
-                    <span className="ml-1 rounded bg-slate-100 px-1.5 py-0.5 text-xs font-normal text-slate-600">
-                      {selectedAgent.role} · {selectedAgent.conn_type}
-                    </span>
-                  </h3>
-                  <p className="mt-0.5 text-xs text-slate-500">
-                    좌표 ({Math.round(selectedAgent.pos_x)}, {Math.round(selectedAgent.pos_y)}) · 상태: {selectedAgent.status}
-                  </p>
+                <div className="flex items-center gap-2.5">
+                  <AgentLogo
+                    presetKey={selectedAgent.preset_key}
+                    connType={selectedAgent.conn_type}
+                    endpoint={selectedAgent.endpoint}
+                    name={selectedAgent.name}
+                    size="lg"
+                  />
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-900">
+                      {selectedAgent.name}{" "}
+                      <span className="ml-1 rounded bg-slate-100 px-1.5 py-0.5 text-xs font-normal text-slate-600">
+                        {selectedAgent.role} · {selectedAgent.conn_type}
+                      </span>
+                    </h3>
+                    <p className="mt-0.5 text-xs text-slate-500">
+                      좌표 ({Math.round(selectedAgent.pos_x)}, {Math.round(selectedAgent.pos_y)}) · 상태: {selectedAgent.status}
+                    </p>
+                  </div>
                 </div>
                 <div className="flex items-center gap-2">
                   <button
@@ -1640,7 +1659,16 @@ export function OfficeCommandCenterView({
                         >
                           {/* Header */}
                           <div className="flex items-start justify-between gap-2">
-                            <div className="min-w-0 flex-1">
+                            <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                              <AgentLogo
+                                presetKey={a.preset_key}
+                                connType={a.conn_type}
+                                endpoint={a.endpoint}
+                                name={a.name}
+                                size="lg"
+                                className="mt-0.5"
+                              />
+                              <div className="min-w-0 flex-1">
                               <div className="flex flex-wrap items-center gap-1.5">
                                 <span
                                   className={`h-2 w-2 shrink-0 rounded-full ${
@@ -1662,6 +1690,7 @@ export function OfficeCommandCenterView({
                               <p className="mt-0.5 truncate font-mono text-[11px] text-slate-400">
                                 {isDb ? `queue-db · role_tag=@${slug}` : a.endpoint || "peer://auto"}
                               </p>
+                              </div>
                             </div>
 
                             <div className="flex shrink-0 items-center gap-1">
@@ -1687,8 +1716,8 @@ export function OfficeCommandCenterView({
                             </div>
                           </div>
 
-                          {/* Daily Quota Bar */}
-                          {u && (
+                          {/* Daily Quota Bar (internal agents only; external agents show live queue count) */}
+                          {!isDb && u ? (
                             <div className="space-y-1">
                               <div className="flex items-center justify-between text-[11px] text-slate-500">
                                 <span>일일 한도 · 동시성 {u.max_concurrency}</span>
@@ -1703,7 +1732,21 @@ export function OfficeCommandCenterView({
                                 />
                               </div>
                             </div>
-                          )}
+                          ) : isDb ? (
+                            (() => {
+                              const extOrders = workOrders.filter((o) => o.role_tag.toLowerCase() === slug);
+                              const activeExt = extOrders.filter((o) => o.status === "pending" || o.status === "working").length;
+                              const doneExt = extOrders.filter((o) => o.status === "completed").length;
+                              return (
+                                <div className="flex items-center justify-between rounded-xl bg-slate-50 px-2.5 py-1.5 text-[11px] text-slate-500">
+                                  <span>{isEmail ? "이메일 브릿지 연동" : "외부 큐 연동"}</span>
+                                  <span className="font-mono tabular-nums text-slate-700">
+                                    진행 {activeExt} · 완료 {doneExt}
+                                  </span>
+                                </div>
+                              );
+                            })()
+                          ) : null}
 
                           {/* Quick Action Footer */}
                           <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-slate-100 pt-2.5">
@@ -1731,22 +1774,24 @@ export function OfficeCommandCenterView({
                                   <Database className="h-3 w-3" /> DB 조회
                                 </button>
                               )}
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setQuotaModal({
-                                    agentId: a.id,
-                                    agentName: a.name,
-                                    maxConcurrency: u?.max_concurrency ?? 2,
-                                    dailyTokenLimit: u?.daily_token_limit ?? 200000,
-                                    runTokenLimit: 40000,
-                                    dailyCostLimitUsd: u?.daily_cost_limit_usd ?? 5.0,
-                                  });
-                                }}
-                                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50"
-                              >
-                                <SlidersHorizontal className="h-3 w-3" /> 한도
-                              </button>
+                              {!isDb && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setQuotaModal({
+                                      agentId: a.id,
+                                      agentName: a.name,
+                                      maxConcurrency: u?.max_concurrency ?? 2,
+                                      dailyTokenLimit: u?.daily_token_limit ?? 200000,
+                                      runTokenLimit: 40000,
+                                      dailyCostLimitUsd: u?.daily_cost_limit_usd ?? 5.0,
+                                    });
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50"
+                                >
+                                  <SlidersHorizontal className="h-3 w-3" /> 한도
+                                </button>
+                              )}
                             </div>
                           </div>
                         </div>
@@ -1791,7 +1836,7 @@ export function OfficeCommandCenterView({
                             setNewEndpoint(p.defaultEndpoint);
                             setNewName(`${p.name} · ${newRole}`);
                           }}
-                          className={`rounded-full px-3 py-1.5 text-xs font-semibold transition ${
+                          className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold transition ${
                             newPresetKey === p.key
                               ? "bg-[#2563EB] text-white shadow-sm"
                               : p.connType === "이메일브릿지"
@@ -1799,6 +1844,7 @@ export function OfficeCommandCenterView({
                               : "border border-blue-200 bg-blue-50/60 text-blue-800 hover:bg-blue-100"
                           }`}
                         >
+                          <AgentLogo presetKey={p.key} connType={p.connType} endpoint={p.defaultEndpoint} name={p.name} size="xs" />
                           {p.name}
                         </button>
                       ))}
@@ -1817,12 +1863,13 @@ export function OfficeCommandCenterView({
                             setNewEndpoint(p.defaultEndpoint);
                             setNewName(`${p.name} · ${newRole}`);
                           }}
-                          className={`rounded-full px-3 py-1.5 text-xs font-semibold transition ${
+                          className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold transition ${
                             newPresetKey === p.key
                               ? "bg-slate-900 text-white shadow-sm"
                               : "border border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-400"
                           }`}
                         >
+                          <AgentLogo presetKey={p.key} connType={p.connType} endpoint={p.defaultEndpoint} name={p.name} size="xs" />
                           {p.name} <span className="opacity-70">{p.connType}</span>
                         </button>
                       ))}

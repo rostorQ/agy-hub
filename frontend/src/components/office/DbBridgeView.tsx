@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Check, Copy, Database, ExternalLink, Mail, RefreshCw, Terminal } from "lucide-react";
 import { OfficeAgent } from "../../lib/officeApi";
 import { queueApi, QueueStatusInfo, WorkOrder } from "../../lib/queueApi";
+import { AgentLogo } from "./AgentLogo";
 
 interface DbBridgeViewProps {
   agents: OfficeAgent[];
@@ -365,6 +366,7 @@ curl -X POST ${hubOrigin}/api/queue/orders/${sampleOrderId}/complete \\
                   : "border border-slate-200 bg-white text-slate-700 hover:border-[#2563EB]"
               }`}
             >
+              <AgentLogo presetKey={ag.slug} name={ag.name} size="xs" />
               <span>{ag.name}</span>
               <span
                 className={`rounded-full px-1.5 py-0.5 font-mono text-[11px] ${

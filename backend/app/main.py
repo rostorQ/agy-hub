@@ -17,7 +17,7 @@ from app.guardrails import guardrails
 from app.peer_direct import start_peer_sync, stop_peer_sync
 from app.queue_db import queue_db
 from app.queue_sync import handle_pg_queue_notify
-from app.routers import agy, api_keys, auth, delegate, files, messages, office, ops, push, rules, system, topics, work_orders
+from app.routers import agy, api_keys, auth, delegate, files, messages, office, push, rules, system, topics, work_orders
 from app.webpush import ensure_vapid_keys
 
 logging.basicConfig(
@@ -112,7 +112,6 @@ app.include_router(agy.router)
 app.include_router(office.router)
 app.include_router(delegate.router)
 app.include_router(work_orders.router)
-app.include_router(ops.router)
 
 static_dir = settings.static_dir
 assets_dir = static_dir / "assets"

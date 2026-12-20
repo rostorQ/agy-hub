@@ -69,7 +69,6 @@ import {
 } from "../lib/delegateApi";
 import { RichBody } from "./RichBody";
 import { FilePreviewModal, PreviewFile } from "./FilePreviewModal";
-import { HostOpsModal } from "./HostOpsModal";
 import {
   AlertBanner,
   Badge,
@@ -300,7 +299,6 @@ export function AgyConsoleView({
   const [usageLoading, setUsageLoading] = useState(false);
   const [usageError, setUsageError] = useState<string | null>(null);
   const [showJobFilterModal, setShowJobFilterModal] = useState(false);
-  const [showHostOpsModal, setShowHostOpsModal] = useState(false);
   const [mobileSlideIdx, setMobileSlideIdx] = useState(0);
 
   const promptInputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -1007,9 +1005,6 @@ export function AgyConsoleView({
             {onlineCount > 0 ? `온라인 ${onlineCount}/${workers.length}대` : "워커 오프라인"}
           </Badge>
         </div>
-        <Button variant="secondary" size="sm" onClick={() => setShowHostOpsModal(true)}>
-          <Cpu className="h-3.5 w-3.5" /> 호스트 명령
-        </Button>
       </div>
 
       {/* 2-Column Layout: Mobile uses inline worker pills; Desktop lg+ shows Right sticky 4-col panel */}
@@ -1043,13 +1038,6 @@ export function AgyConsoleView({
                 </span>
               </div>
               <div className="flex items-center gap-1.5 md:hidden">
-                <button
-                  type="button"
-                  onClick={() => setShowHostOpsModal(true)}
-                  className="inline-flex h-7 items-center gap-1 rounded-lg border border-slate-200 bg-surface px-2 text-2xs font-medium text-slate-700 hover:bg-slate-50"
-                >
-                  <Cpu className="h-3 w-3" /> 호스트
-                </button>
                 <Badge
                   tone={onlineCount > 0 ? "success" : "neutral"}
                   shape="pill"
@@ -2578,11 +2566,6 @@ export function AgyConsoleView({
           </div>
         </form>
       </Modal>
-      <HostOpsModal
-        open={showHostOpsModal}
-        onClose={() => setShowHostOpsModal(false)}
-        onNotify={onNotify}
-      />
     </div>
   );
 }

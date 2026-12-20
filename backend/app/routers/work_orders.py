@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 from datetime import timedelta
+import hmac
 import json
 import logging
 from pathlib import Path
 from typing import Any
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 
 from app.config import settings
@@ -16,12 +17,50 @@ from app.events import broker
 from app.guardrails import guardrails
 from app.queue_db import queue_db
 from app.queue_sync import sync_completed_work_order_to_office
-from app.routers.ops import require_queue_caller
-from app.security import require_auth
+from app.security import (
+    extract_bearer_token,
+    hash_api_key,
+    is_request_authenticated,
+    require_auth,
+)
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/queue", tags=["queue"])
+
+
+async def require_queue_caller(request: Request) -> dict:
+    """Allow authenticated session, agy:worker API key, OR internal PEER_TOKEN (for queue-mcp.js)."""
+    raw_token = extract_bearer_token(request)
+    peer_secret = (settings.peer_token or "").strip()
+    if raw_token and peer_secret and hmac.compare_digest(raw_token, peer_secret):
+        return {"actor": "internal-peer", "via": "peer_token"}
+
+    async with get_db() as db:
+        if await is_request_authenticated(request, db):
+            return {"actor": "web-user", "via": "session"}
+        if raw_token:
+            key_hash = hash_api_key(raw_token)
+            cur = await db.execute(
+                "SELECT id, name, scopes, is_active FROM api_keys WHERE key_hash = ?",
+                (key_hash,),
+            )
+            row = await cur.fetchone()
+            await cur.close()
+            if row and int(row["is_active"]) == 1:
+                scopes = {s.strip() for s in str(row["scopes"] or "").split(",") if s.strip()}
+                if scopes & {"agy:worker", "ops:exec"}:
+                    await db.execute(
+                        "UPDATE api_keys SET last_used_at = ? WHERE id = ?",
+                        (settings.now_iso(), int(row["id"])),
+                    )
+                    await db.commit()
+                    return {"actor": f"api:{row['name']}", "via": "api_key"}
+
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="인증이 필요합니다. 로그인 세션 또는 API 키를 제공하세요.",
+    )
 
 TIER_RANK = {"oauth_free": 0, "standard": 1, "premium": 2}
 TIER_ESCALATION = {"oauth_free": "standard", "standard": "premium", "premium": "premium"}

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Database, Link2, Plus, X } from "lucide-react";
 import { OfficeAgent, OfficeAgentStatus, OfficeEdge } from "../../lib/officeApi";
+import { AgentLogo } from "./AgentLogo";
 import { DeskIcon } from "./DeskIcon";
 
 interface OfficeCanvasProps {
@@ -347,7 +348,16 @@ export function OfficeCanvas({
                   }`}
                 />
 
-                <DeskIcon className="mb-1.5 h-6 w-12 text-[#334155]" />
+                <div className="mb-1.5 flex items-center gap-2 pr-5">
+                  <AgentLogo
+                    presetKey={agent.preset_key}
+                    connType={agent.conn_type}
+                    endpoint={agent.endpoint}
+                    name={agent.name}
+                    size="md"
+                  />
+                  <DeskIcon className="h-5 w-10 text-[#334155]/75" />
+                </div>
 
                 <div className="flex items-center gap-1.5 pr-4 text-sm font-semibold">
                   <span
