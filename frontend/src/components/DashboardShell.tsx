@@ -15,6 +15,7 @@ import {
   Terminal,
   WifiOff,
   X,
+  Zap,
 } from "lucide-react";
 import {
   ApiError,
@@ -25,6 +26,7 @@ import {
 import { registerServiceWorker } from "../lib/push";
 import { AgyConsoleView } from "./AgyConsoleView";
 import { ArtifactsView } from "./ArtifactsView";
+import { AutomationsView } from "./AutomationsView";
 import { CommandItem, CommandPalette } from "./CommandPalette";
 import { FeedView } from "./FeedView";
 import { OfficeCommandCenterView } from "./OfficeCommandCenterView";
@@ -36,12 +38,13 @@ interface DashboardShellProps {
   onLocked: () => void;
 }
 
-type ActiveTab = "feed" | "agy" | "office" | "usage" | "artifacts" | "settings";
+type ActiveTab = "feed" | "agy" | "office" | "automations" | "usage" | "artifacts" | "settings";
 
 const TAB_LABELS: Record<ActiveTab, string> = {
   feed: "알림함",
   agy: "Agy 콘솔",
   office: "오피스",
+  automations: "자동화",
   usage: "사용량",
   artifacts: "파일함",
   settings: "설정",
@@ -64,6 +67,7 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
   const [feedResetSignal, setFeedResetSignal] = useState(0);
   const [agySignal, setAgySignal] = useState(0);
   const [officeSignal, setOfficeSignal] = useState(0);
+  const [automationSignal, setAutomationSignal] = useState(0);
   const [artifactsSignal, setArtifactsSignal] = useState(0);
   const [settingsSignal, setSettingsSignal] = useState(0);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("general");
@@ -264,6 +268,13 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
     [showToast]
   );
 
+  const notifyAutomations = useCallback(
+    (title: string, subtitle: string, variant: "success" | "error" = "success") => {
+      showToast({ title, subtitle, targetTab: "automations", variant });
+    },
+    [showToast]
+  );
+
   const notifyArtifacts = useCallback(
     (title: string, subtitle: string, variant: "success" | "error" = "success") => {
       showToast({ title, subtitle, targetTab: "artifacts", variant });
@@ -336,6 +347,7 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
     } else if (
       tabParam === "agy" ||
       tabParam === "office" ||
+      tabParam === "automations" ||
       tabParam === "usage" ||
       tabParam === "artifacts" ||
       tabParam === "settings"
@@ -507,7 +519,11 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
     es.addEventListener("queue.requeued", onOfficeEvent as EventListener);
     es.addEventListener("queue.dead", onOfficeEvent as EventListener);
     es.addEventListener("queue.quality_rejected", onOfficeEvent as EventListener);
+    es.addEventListener("queue.delegated", onOfficeEvent as EventListener);
     es.addEventListener("queue.updated", onOfficeEvent as EventListener);
+    es.addEventListener("automation.updated", () => {
+      setAutomationSignal((n) => n + 1);
+    });
 
     return () => {
       es.close();
@@ -607,6 +623,7 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
     setFeedSignal((n) => n + 1);
     setAgySignal((n) => n + 1);
     setOfficeSignal((n) => n + 1);
+    setAutomationSignal((n) => n + 1);
     setArtifactsSignal((n) => n + 1);
     setSettingsSignal((n) => n + 1);
     refreshTimerRef.current = window.setTimeout(() => {
@@ -665,6 +682,7 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
       setFeedSignal((n) => n + 1);
       setAgySignal((n) => n + 1);
       setOfficeSignal((n) => n + 1);
+      setAutomationSignal((n) => n + 1);
       if (!esRef.current || esRef.current.readyState !== EventSource.OPEN) {
         reconnectAttemptRef.current = 0;
         setSseNonce((n) => n + 1);
@@ -754,6 +772,15 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
         keywords: "approval 결재 승인",
         icon: <ShieldCheck className="h-4 w-4" />,
         run: () => openOfficeTab("approvals"),
+      },
+      {
+        id: "nav-automations",
+        group: "이동",
+        label: "자동화 (스케줄·배치 관리)",
+        hint: "탭",
+        keywords: "automation cron schedule 자동화 스케줄 반복 예약",
+        icon: <Zap className="h-4 w-4" />,
+        run: () => setActiveTab("automations"),
       },
       {
         id: "nav-usage",
@@ -970,6 +997,7 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
                   { id: "feed", label: "알림함", icon: Inbox, badge: sidebarFeedBadge, badgeCls: "bg-slate-900 text-white" },
                   { id: "agy", label: "Agy 콘솔", icon: Terminal, badge: activeAgyJobs, badgeCls: "bg-sky-500 text-white" },
                   { id: "office", label: "오피스", icon: LayoutGrid, badge: officePendingCount, badgeCls: "bg-amber-500 text-white" },
+                  { id: "automations", label: "자동화", icon: Zap, badge: 0, badgeCls: "" },
                   { id: "usage", label: "사용량", icon: Gauge, badge: 0, badgeCls: "" },
                   { id: "artifacts", label: "파일함", icon: FolderOpen, badge: 0, badgeCls: "" },
                   { id: "settings", label: "설정", icon: Settings, badge: 0, badgeCls: "" },
@@ -1112,6 +1140,23 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
                   {officePendingCount}
                 </span>
               )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab("automations")}
+              className={`flex items-center gap-2.5 rounded-control px-3 py-2 text-body-sm transition ${
+                activeTab === "automations"
+                  ? "bg-slate-900/[0.06] font-semibold text-slate-900"
+                  : "font-medium text-slate-600 hover:bg-slate-100/80 hover:text-slate-900"
+              }`}
+            >
+              <Zap
+                className={`h-4 w-4 ${
+                  activeTab === "automations" ? "text-slate-900" : "text-slate-400"
+                }`}
+              />
+              자동화
             </button>
 
             <button
@@ -1424,6 +1469,12 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
               onNotify={notifyOffice}
             />
           )}
+          {activeTab === "automations" && (
+            <AutomationsView
+              refreshSignal={automationSignal}
+              onNotify={notifyAutomations}
+            />
+          )}
           {activeTab === "usage" && <UsageView refreshSignal={agySignal} />}
           {activeTab === "artifacts" && (
             <ArtifactsView refreshSignal={artifactsSignal} onNotify={notifyArtifacts} />
@@ -1449,7 +1500,7 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
           keyboardOpen ? "hidden" : ""
         }`}
       >
-        <div className="grid h-16 grid-cols-6">
+        <div className="grid h-16 grid-cols-7">
           <button
             type="button"
             onClick={() => handleTabSelect("feed")}
@@ -1512,6 +1563,22 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
               )}
             </span>
             오피스
+          </button>
+          <button
+            type="button"
+            onClick={() => handleTabSelect("automations")}
+            className={`flex flex-col items-center justify-center gap-0.5 text-[10px] transition ${
+              activeTab === "automations" ? "font-semibold text-slate-900" : "font-medium text-slate-500"
+            }`}
+          >
+            <span
+              className={`flex h-7 w-10 items-center justify-center rounded-full transition ${
+                activeTab === "automations" ? "bg-slate-900/[0.08] text-slate-900" : ""
+              }`}
+            >
+              <Zap className="h-5 w-5" />
+            </span>
+            자동화
           </button>
           <button
             type="button"

@@ -288,6 +288,44 @@ CREATE TABLE IF NOT EXISTS push_delivery_logs (
 
 CREATE INDEX IF NOT EXISTS idx_push_delivery_logs_id
     ON push_delivery_logs (id DESC);
+
+CREATE TABLE IF NOT EXISTS automations (
+    id             TEXT PRIMARY KEY,
+    name           TEXT NOT NULL,
+    description    TEXT NOT NULL DEFAULT '',
+    prompt         TEXT NOT NULL,
+    target_agent   TEXT NOT NULL DEFAULT 'any',
+    schedule_type  TEXT NOT NULL DEFAULT 'daily' CHECK (schedule_type IN ('interval', 'daily', 'weekly', 'once')),
+    schedule_expr  TEXT NOT NULL DEFAULT '09:00',
+    schedule_label TEXT NOT NULL DEFAULT '',
+    enabled        INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    last_run_at    TEXT,
+    next_run_at    TEXT,
+    last_status    TEXT NOT NULL DEFAULT 'idle' CHECK (last_status IN ('idle', 'running', 'success', 'failed')),
+    last_error     TEXT NOT NULL DEFAULT '',
+    run_count      INTEGER NOT NULL DEFAULT 0,
+    created_by     TEXT NOT NULL DEFAULT 'user',
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_automations_enabled_next
+    ON automations (enabled, next_run_at);
+
+CREATE TABLE IF NOT EXISTS automation_runs (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    automation_id  TEXT NOT NULL REFERENCES automations(id) ON DELETE CASCADE,
+    status         TEXT NOT NULL DEFAULT 'running' CHECK (status IN ('running', 'success', 'failed')),
+    trigger_type   TEXT NOT NULL DEFAULT 'schedule',
+    output_preview TEXT NOT NULL DEFAULT '',
+    error_text     TEXT NOT NULL DEFAULT '',
+    started_at     TEXT NOT NULL,
+    finished_at    TEXT,
+    duration_ms    INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_automation_runs_auto
+    ON automation_runs (automation_id, id DESC);
 """
 
 DEFAULT_TOPICS = [

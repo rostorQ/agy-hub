@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { CheckCircle2, Mail, PlugZap, RefreshCw, Save, ShieldCheck } from "lucide-react";
+import { CheckCircle2, Copy, ExternalLink, Mail, PlugZap, RefreshCw, Save, Send, ShieldCheck } from "lucide-react";
 import { queueApi } from "../../lib/queueApi";
 
 interface EmailBridgeViewProps {
@@ -18,10 +18,12 @@ export function EmailBridgeView({ onOpenOrderDetails, onRefresh, onNotify }: Ema
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [sendingTest, setSendingTest] = useState(false);
   const [syncing, setSyncing] = useState(false);
 
   // Config form state
   const [enabled, setEnabled] = useState(false);
+  const [mode, setMode] = useState<"imap_smtp" | "gmail_api">("imap_smtp");
   const [imapHost, setImapHost] = useState("imap.gmail.com");
   const [imapPort, setImapPort] = useState(993);
   const [smtpHost, setSmtpHost] = useState("");
@@ -32,6 +34,19 @@ export function EmailBridgeView({ onOpenOrderDetails, onRefresh, onNotify }: Ema
   const [hasPassword, setHasPassword] = useState(false);
   const [draftsFolder, setDraftsFolder] = useState("");
   const [inboxFolder, setInboxFolder] = useState("INBOX");
+
+  // Gmail REST API OAuth state
+  const [gmailClientId, setGmailClientId] = useState("");
+  const [gmailClientSecret, setGmailClientSecret] = useState("");
+  const [hasGmailSecret, setHasGmailSecret] = useState(false);
+  const [gmailRefreshToken, setGmailRefreshToken] = useState("");
+  const [hasGmailRefreshToken, setHasGmailRefreshToken] = useState(false);
+  const [connectingGmail, setConnectingGmail] = useState(false);
+
+  const callbackUri =
+    typeof window !== "undefined"
+      ? `${window.location.origin}/api/queue/email-bridge/gmail/callback`
+      : "/api/queue/email-bridge/gmail/callback";
 
   // Live status state
   const [configured, setConfigured] = useState(false);
@@ -53,6 +68,7 @@ export function EmailBridgeView({ onOpenOrderDetails, onRefresh, onNotify }: Ema
     try {
       const st = await queueApi.getEmailBridgeStatus();
       setEnabled(st.enabled);
+      setMode(st.mode === "gmail_api" ? "gmail_api" : "imap_smtp");
       setConfigured(st.configured);
       setImapHost(st.imap_host || "imap.gmail.com");
       setImapPort(st.imap_port || 993);
@@ -65,6 +81,9 @@ export function EmailBridgeView({ onOpenOrderDetails, onRefresh, onNotify }: Ema
       setDraftsFolder(st.drafts_folder_raw ?? "");
       setDetectedDraftsFolder(st.drafts_folder || "(자동 감지)");
       setInboxFolder(st.inbox_folder || "INBOX");
+      setGmailClientId(st.gmail_client_id || "");
+      setHasGmailSecret(Boolean(st.has_gmail_client_secret));
+      setHasGmailRefreshToken(Boolean(st.has_gmail_refresh_token));
       setDraftsCount(st.drafts_count ?? 0);
       setDeliveries(st.recent_deliveries ?? []);
     } catch (err) {
@@ -78,23 +97,42 @@ export function EmailBridgeView({ onOpenOrderDetails, onRefresh, onNotify }: Ema
     void loadStatus();
   }, [loadStatus]);
 
+  useEffect(() => {
+    const onMsg = (ev: MessageEvent) => {
+      if (ev.data && typeof ev.data === "object" && ev.data.type === "gmail_oauth_connected") {
+        onNotify("Gmail REST API 연결 완료", `${ev.data.email || "Google 계정"}이 연동되었습니다.`);
+        void loadStatus();
+      }
+    };
+    window.addEventListener("message", onMsg);
+    return () => window.removeEventListener("message", onMsg);
+  }, [loadStatus, onNotify]);
+
+  const buildSavePayload = () => ({
+    enabled,
+    mode,
+    imap_host: imapHost.trim(),
+    imap_port: Number(imapPort) || 993,
+    smtp_host: smtpHost.trim(),
+    smtp_port: Number(smtpPort) || 465,
+    send_on_dispatch: sendOnDispatch,
+    user: user.trim(),
+    password: password.trim() || undefined,
+    drafts_folder: draftsFolder.trim(),
+    inbox_folder: inboxFolder.trim() || "INBOX",
+    gmail_client_id: gmailClientId.trim(),
+    gmail_client_secret: gmailClientSecret.trim() || undefined,
+    gmail_refresh_token: gmailRefreshToken.trim() || undefined,
+  });
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
     try {
-      await queueApi.updateEmailBridgeConfig({
-        enabled,
-        imap_host: imapHost.trim(),
-        imap_port: Number(imapPort) || 993,
-        smtp_host: smtpHost.trim(),
-        smtp_port: Number(smtpPort) || 465,
-        send_on_dispatch: sendOnDispatch,
-        user: user.trim(),
-        password: password.trim() || undefined,
-        drafts_folder: draftsFolder.trim(),
-        inbox_folder: inboxFolder.trim() || "INBOX",
-      });
+      await queueApi.updateEmailBridgeConfig(buildSavePayload());
       setPassword("");
+      setGmailClientSecret("");
+      setGmailRefreshToken("");
       onNotify("이메일 브릿지 설정 저장됨", "재시작 없이 즉시 반영되었습니다.");
       await loadStatus();
     } catch (err) {
@@ -104,39 +142,69 @@ export function EmailBridgeView({ onOpenOrderDetails, onRefresh, onNotify }: Ema
     }
   };
 
+  const handleConnectGmail = async () => {
+    if (!gmailClientId.trim() || (!gmailClientSecret.trim() && !hasGmailSecret)) {
+      onNotify("OAuth 정보 필요", "먼저 Gmail Client ID와 Client Secret을 입력해 주세요.", "error");
+      return;
+    }
+    setConnectingGmail(true);
+    try {
+      await queueApi.updateEmailBridgeConfig({ ...buildSavePayload(), mode: "gmail_api", enabled: true });
+      setGmailClientSecret("");
+      const res = await queueApi.getGmailOAuthUrl();
+      window.open(res.auth_url, "agy_gmail_oauth", "width=540,height=680");
+    } catch (err) {
+      onNotify("Google 연결 시작 실패", err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setConnectingGmail(false);
+    }
+  };
+
   const handleTest = async () => {
     setTesting(true);
     try {
-      // Save current form values first if user typed a new password or host
-      if (password.trim() || user.trim()) {
-        await queueApi.updateEmailBridgeConfig({
-          enabled,
-          imap_host: imapHost.trim(),
-          imap_port: Number(imapPort) || 993,
-          smtp_host: smtpHost.trim(),
-          smtp_port: Number(smtpPort) || 465,
-          send_on_dispatch: sendOnDispatch,
-          user: user.trim(),
-          password: password.trim() || undefined,
-          drafts_folder: draftsFolder.trim(),
-          inbox_folder: inboxFolder.trim() || "INBOX",
-        });
-        setPassword("");
-      }
+      await queueApi.updateEmailBridgeConfig(buildSavePayload());
+      setPassword("");
+      setGmailClientSecret("");
+      setGmailRefreshToken("");
       const res = await queueApi.testEmailBridge();
       if (res.ok) {
         onNotify(
-          "IMAP 연결 성공",
-          `임시보관함: ${res.drafts_folder} (${res.drafts_count ?? 0}건) · SMTP: ${res.smtp_host}`
+          res.mode === "gmail_api" ? "Gmail REST API 연결 성공" : "IMAP 연결 성공",
+          `임시보관함: ${res.drafts_folder} (${res.drafts_count ?? 0}건) · 발송: ${res.smtp_host}`
         );
         await loadStatus();
       } else {
-        onNotify("IMAP 연결 실패", res.error || "계정 또는 앱 비밀번호를 확인해 주세요.", "error");
+        onNotify("연결 실패", res.error || "인증 정보를 확인해 주세요.", "error");
       }
     } catch (err) {
       onNotify("연결 테스트 오류", err instanceof Error ? err.message : String(err), "error");
     } finally {
       setTesting(false);
+    }
+  };
+
+  const handleTestSend = async () => {
+    setSendingTest(true);
+    try {
+      await queueApi.updateEmailBridgeConfig(buildSavePayload());
+      setPassword("");
+      setGmailClientSecret("");
+      setGmailRefreshToken("");
+      const res = await queueApi.testSendEmailBridge();
+      if (res.ok) {
+        onNotify(
+          "테스트 메일 발송 성공",
+          `${res.to || user || "계정"}으로 발송 완료 (${res.mode === "gmail_api" ? "Gmail REST API" : res.smtp_host || "SMTP"})`
+        );
+        await loadStatus();
+      } else {
+        onNotify("테스트 메일 발송 실패", res.error || "발송 설정을 확인해 주세요.", "error");
+      }
+    } catch (err) {
+      onNotify("테스트 발송 오류", err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setSendingTest(false);
     }
   };
 
@@ -203,6 +271,132 @@ export function EmailBridgeView({ onOpenOrderDetails, onRefresh, onNotify }: Ema
           </label>
         </div>
 
+        {/* Transport Mode Switcher */}
+        <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-slate-100 p-1">
+          <button
+            type="button"
+            onClick={() => setMode("gmail_api")}
+            className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+              mode === "gmail_api"
+                ? "bg-white text-slate-900 shadow-sm"
+                : "text-slate-600 hover:text-slate-900"
+            }`}
+          >
+            Gmail REST API (추천)
+          </button>
+          <button
+            type="button"
+            onClick={() => setMode("imap_smtp")}
+            className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+              mode === "imap_smtp"
+                ? "bg-white text-slate-900 shadow-sm"
+                : "text-slate-600 hover:text-slate-900"
+            }`}
+          >
+            IMAP / SMTP (범용)
+          </button>
+        </div>
+
+        {mode === "gmail_api" ? (
+          <div className="space-y-3">
+            <div className="rounded-xl border border-sky-200 bg-sky-50/70 p-3 text-[11px] text-sky-900">
+              <p className="font-semibold">Google Cloud OAuth 설정 (1회)</p>
+              <p className="mt-0.5 text-sky-800/90">
+                GCP → Gmail API 사용 설정 → OAuth 클라이언트(웹 앱) 생성 시 아래 리디렉션 URI를 등록하세요.
+                동의 화면은 <b>프로덕션(게시)</b>으로 전환해야 7일 만료를 방지할 수 있습니다.
+              </p>
+              <div className="mt-2 flex items-center gap-1.5">
+                <code className="min-w-0 flex-1 truncate rounded-lg border border-sky-200 bg-white px-2 py-1 font-mono text-[10px] text-slate-800">
+                  {callbackUri}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(callbackUri);
+                    onNotify("복사됨", "Redirect URI가 클립보드에 복사되었습니다.");
+                  }}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-sky-300 bg-white px-2 py-1 text-[10px] font-semibold text-sky-800 hover:bg-sky-50"
+                >
+                  <Copy className="h-3 w-3" /> 복사
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-[11px] font-semibold text-slate-600">Gmail OAuth Client ID</label>
+              <input
+                type="text"
+                value={gmailClientId}
+                onChange={(e) => setGmailClientId(e.target.value)}
+                placeholder="xxxx.apps.googleusercontent.com"
+                className="w-full rounded-xl border border-slate-200 px-3 py-2 font-mono text-[16px] text-slate-900 outline-none focus:border-amber-500 md:text-xs"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex items-center justify-between">
+                <label className="text-[11px] font-semibold text-slate-600">Gmail OAuth Client Secret</label>
+                {hasGmailSecret && (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700">
+                    <ShieldCheck className="h-3 w-3" /> 저장됨
+                  </span>
+                )}
+              </div>
+              <input
+                type="password"
+                value={gmailClientSecret}
+                onChange={(e) => setGmailClientSecret(e.target.value)}
+                placeholder={hasGmailSecret ? "•••••••••••• (유지하려면 비워두세요)" : "GOCSPX-..."}
+                className="w-full rounded-xl border border-slate-200 px-3 py-2 font-mono text-[16px] text-slate-900 outline-none focus:border-amber-500 md:text-xs"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-slate-800">
+                  {hasGmailRefreshToken ? `연결됨 (${user || "Gmail 계정"})` : "Google 계정 미연결"}
+                </p>
+                <p className="text-[11px] text-slate-500">
+                  {hasGmailRefreshToken
+                    ? "Refresh Token이 안전하게 저장되어 자동 갱신됩니다."
+                    : "버튼을 눌러 Google 로그인 후 권한을 허용해 주세요."}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={connectingGmail}
+                onClick={() => void handleConnectGmail()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-sky-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                {connectingGmail ? "열리는 중..." : hasGmailRefreshToken ? "Google 재연결" : "Google 계정 연결"}
+              </button>
+            </div>
+
+            <details className="rounded-xl border border-slate-200/80 px-3 py-2 text-[11px] text-slate-600">
+              <summary className="cursor-pointer font-semibold text-slate-700">
+                고급: Refresh Token 직접 입력 (선택)
+              </summary>
+              <div className="mt-2 space-y-2">
+                <input
+                  type="email"
+                  value={user}
+                  onChange={(e) => setUser(e.target.value)}
+                  placeholder="발신/수신 Gmail 주소 (your-account@gmail.com)"
+                  className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-800 outline-none focus:border-amber-500"
+                />
+                <input
+                  type="password"
+                  value={gmailRefreshToken}
+                  onChange={(e) => setGmailRefreshToken(e.target.value)}
+                  placeholder={hasGmailRefreshToken ? "저장됨 (교체 시에만 입력)" : "1//0g..."}
+                  className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono text-xs text-slate-800 outline-none focus:border-amber-500"
+                />
+              </div>
+            </details>
+          </div>
+        ) : (
+          <>
         {/* Quick Provider Presets */}
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="text-[11px] font-medium text-slate-500">빠른 서버 프리셋:</span>
@@ -318,6 +512,8 @@ export function EmailBridgeView({ onOpenOrderDetails, onRefresh, onNotify }: Ema
             />
           </div>
         </div>
+          </>
+        )}
 
         <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs text-slate-700">
           <input
@@ -334,10 +530,19 @@ export function EmailBridgeView({ onOpenOrderDetails, onRefresh, onNotify }: Ema
             type="button"
             disabled={testing || loading}
             onClick={() => void handleTest()}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50"
           >
             <PlugZap className="h-3.5 w-3.5" />
             {testing ? "테스트 중..." : "연결 테스트"}
+          </button>
+          <button
+            type="button"
+            disabled={sendingTest || loading}
+            onClick={() => void handleTestSend()}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-sky-200 bg-sky-50 px-3 py-2 text-xs font-semibold text-sky-900 hover:bg-sky-100 disabled:opacity-50"
+          >
+            <Send className="h-3.5 w-3.5" />
+            {sendingTest ? "발송 중..." : "테스트 메일 발송"}
           </button>
           <button
             type="submit"
@@ -426,6 +631,10 @@ export function EmailBridgeView({ onOpenOrderDetails, onRefresh, onNotify }: Ema
             </li>
             <li>
               <b>자동 정리</b>: 반영 완료 직후 지시메일과 임시메일을 자동으로 삭제해 메일함을 깔끔하게 유지합니다.
+            </li>
+            <li>
+              <b>연쇄 자동 위임</b>: 발송 메일에 동료 에이전트 목록이 자동 포함되며, 회신 본문 하단에{" "}
+              <code>[DELEGATE:muse] 후속 지시</code>를 적으면 본인 결과물과 함께 다음 에이전트 큐로 자동 전달됩니다.
             </li>
           </ol>
           <pre className="mt-2.5 overflow-x-auto rounded-xl bg-[#0f172a] p-3 font-mono text-[11px] text-slate-100">

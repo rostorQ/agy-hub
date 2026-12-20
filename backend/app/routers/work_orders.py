@@ -9,6 +9,7 @@ from typing import Any
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from app.config import settings
@@ -387,7 +388,40 @@ async def _unlock_dependent_orders(
 
     for uo in unlocked_orders:
         await broker.publish("queue.unlocked", {"id": uo["id"], "unlocked_by": completed_id})
-        if uo.get("cost_tier") == "oauth_free":
+        # Check if unlocked order targets an enabled 이메일브릿지 agent -> send email directly
+        sent_email = False
+        try:
+            from app.email_bridge import send_work_order_email
+            from app.queue_sync import (
+                _load_enabled_office_agents,
+                _resolve_target_agent,
+                build_peer_directory_prompt,
+                is_email_bridge_agent,
+            )
+
+            agents = await _load_enabled_office_agents()
+            matched_agent, resolved_slug = _resolve_target_agent(uo.get("role_tag", ""), agents)
+            if matched_agent and is_email_bridge_agent(matched_agent):
+                ep = str(matched_agent.get("endpoint") or "").strip()
+                email_to = ep[len("mailto:") :].strip() if ep.startswith("mailto:") else ""
+                peer_block = await build_peer_directory_prompt(exclude_role_tag=resolved_slug or uo.get("role_tag", ""))
+                full_prompt = str(uo.get("prompt") or "")
+                if upstream_output.strip():
+                    full_prompt = f"[선행 단계 결과물]\n{upstream_output.strip()[:6000]}\n\n---\n[현재 단계 지시]\n{full_prompt}"
+                await send_work_order_email(
+                    order_id=uo["id"],
+                    title=uo["title"],
+                    role_tag=resolved_slug or uo.get("role_tag", "general"),
+                    prompt=full_prompt,
+                    input_files=list(uo.get("input_files") or []),
+                    to_addr=email_to,
+                    peer_directory_block=peer_block,
+                )
+                sent_email = True
+        except Exception as exc:
+            logger.warning("Auto email dispatch of unlocked DAG order %s failed: %s", uo["id"], exc)
+
+        if not sent_email and uo.get("cost_tier") == "oauth_free":
             try:
                 await dispatch_work_order_to_office(uo, upstream_output=upstream_output)
             except Exception as exc:
@@ -632,6 +666,37 @@ async def create_work_order(payload: WorkOrderCreateRequest) -> dict[str, Any]:
     row = await queue_db.fetch_one("SELECT * FROM work_orders WHERE id = ?", (order_id,))
     order = _row_to_order(row)  # type: ignore[arg-type]
     _sync_order_file(order)
+
+    # If the target role_tag belongs to an enabled 이메일브릿지 agent, dispatch email automatically
+    if initial_status == "pending" and not (idem or "").startswith("email_inbox:"):
+        try:
+            from app.email_bridge import send_work_order_email
+            from app.queue_sync import (
+                _load_enabled_office_agents,
+                _resolve_target_agent,
+                build_peer_directory_prompt,
+                is_email_bridge_agent,
+            )
+
+            agents = await _load_enabled_office_agents()
+            matched_agent, resolved_slug = _resolve_target_agent(order["role_tag"], agents)
+            if matched_agent and is_email_bridge_agent(matched_agent):
+                ep = str(matched_agent.get("endpoint") or "").strip()
+                email_to = ep[len("mailto:") :].strip() if ep.startswith("mailto:") else ""
+                peer_block = await build_peer_directory_prompt(exclude_role_tag=resolved_slug or order["role_tag"])
+                mail_res = await send_work_order_email(
+                    order_id=order_id,
+                    title=order["title"],
+                    role_tag=resolved_slug or order["role_tag"],
+                    prompt=order["prompt"],
+                    input_files=order["input_files"],
+                    to_addr=email_to,
+                    peer_directory_block=peer_block,
+                )
+                order["email_dispatch"] = mail_res
+        except Exception as exc:
+            logger.warning("Auto email dispatch in create_work_order failed for %s: %s", order_id, exc)
+
     await broker.publish("queue.created", {"id": order_id, "status": initial_status, "role_tag": order["role_tag"]})
     return order
 
@@ -872,6 +937,7 @@ async def complete_work_order(order_id: str, payload: WorkOrderCompleteRequest) 
     _sync_order_file(updated)
 
     unlocked: list[str] = []
+    delegated: list[dict[str, Any]] = []
     if final_status == "completed":
         output_ref = updated["output_file_path"] or str(_queue_root() / "done" / f"{order_id}.md")
         unlocked = await _unlock_dependent_orders(
@@ -880,14 +946,27 @@ async def complete_work_order(order_id: str, payload: WorkOrderCompleteRequest) 
             upstream_output=payload.result_markdown.strip(),
         )
         try:
+            from app.queue_sync import process_answer_delegations
+
+            delegated = await process_answer_delegations(
+                updated,
+                payload.result_markdown.strip(),
+                actor=payload.agent_id.strip(),
+            )
+        except Exception as exc:
+            logger.warning("Delegation chain processing failed for %s: %s", order_id, exc)
+        try:
             from app.email_bridge import maybe_save_completed_answer_to_email_draft
 
             await maybe_save_completed_answer_to_email_draft(updated, completed_by=payload.agent_id.strip())
         except Exception as exc:
             logger.debug("Email draft answer save skipped for %s: %s", order_id, exc)
     await sync_completed_work_order_to_office(order_id)
-    await broker.publish("queue.completed", {"id": order_id, "status": final_status, "unlocked": unlocked})
-    return {"order": updated, "quality_passed": True, "unlocked": unlocked}
+    await broker.publish(
+        "queue.completed",
+        {"id": order_id, "status": final_status, "unlocked": unlocked, "delegated": delegated},
+    )
+    return {"order": updated, "quality_passed": True, "unlocked": unlocked, "delegated": delegated}
 
 
 @router.post("/orders/{order_id}/fail", dependencies=[Depends(require_queue_caller)])
@@ -1214,6 +1293,7 @@ class EmailDraftReplyRequest(BaseModel):
 
 class EmailBridgeConfigUpdateRequest(BaseModel):
     enabled: bool | None = None
+    mode: str | None = Field(default=None, pattern="^(imap_smtp|gmail_api)$")
     imap_host: str | None = Field(default=None, max_length=200)
     imap_port: int | None = Field(default=None, ge=1, le=65535)
     smtp_host: str | None = Field(default=None, max_length=200)
@@ -1224,6 +1304,11 @@ class EmailBridgeConfigUpdateRequest(BaseModel):
     clear_password: bool = False
     drafts_folder: str | None = Field(default=None, max_length=120)
     inbox_folder: str | None = Field(default=None, max_length=120)
+    gmail_client_id: str | None = Field(default=None, max_length=300)
+    gmail_client_secret: str | None = Field(default=None, max_length=300)
+    clear_gmail_client_secret: bool = False
+    gmail_refresh_token: str | None = Field(default=None, max_length=600)
+    clear_gmail_refresh_token: bool = False
 
 
 @router.get("/email-bridge/status", dependencies=[Depends(require_queue_caller)])
@@ -1275,6 +1360,75 @@ async def update_email_bridge_config(payload: EmailBridgeConfigUpdateRequest) ->
     return await save_email_bridge_config(payload.model_dump(exclude_none=True))
 
 
+def _resolve_gmail_redirect_uri(request: Request) -> str:
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "https").split(",")[0].strip()
+    host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc).split(",")[0].strip()
+    return f"{proto}://{host}/api/queue/email-bridge/gmail/callback"
+
+
+@router.get("/email-bridge/gmail/auth-url", dependencies=[Depends(require_auth)])
+async def get_gmail_oauth_auth_url(request: Request) -> dict[str, Any]:
+    from app.email_bridge import build_gmail_oauth_url
+
+    redirect_uri = _resolve_gmail_redirect_uri(request)
+    try:
+        res = build_gmail_oauth_url(redirect_uri)
+        return {"ok": True, **res}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/email-bridge/gmail/callback", response_class=HTMLResponse)
+async def gmail_oauth_callback(
+    code: str = Query(default=""),
+    state: str = Query(default=""),
+    error: str = Query(default=""),
+) -> HTMLResponse:
+    from app.email_bridge import exchange_gmail_oauth_code
+
+    if error:
+        return HTMLResponse(
+            f"""<!doctype html><html lang="ko"><meta charset="utf-8"><body style="font-family:sans-serif;padding:32px;background:#f8fafc;color:#0f172a">
+            <h2>Google 계정 연결이 취소되었습니다</h2>
+            <p style="color:#be123c">{error}</p>
+            <p><a href="/?tab=office">AI 오피스로 돌아가기</a></p>
+            </body></html>""",
+            status_code=400,
+        )
+    if not code or not state:
+        return HTMLResponse("<h3>code 또는 state 파라미터가 누락되었습니다.</h3>", status_code=400)
+
+    try:
+        res = await exchange_gmail_oauth_code(code, state)
+        email = res.get("email") or ""
+        return HTMLResponse(
+            f"""<!doctype html><html lang="ko"><meta charset="utf-8"><body style="font-family:sans-serif;padding:32px;background:#f8fafc;color:#0f172a">
+            <h2 style="color:#047857">✓ Gmail REST API 연결 완료</h2>
+            <p>연결된 계정: <b>{email}</b></p>
+            <p>이 창은 자동으로 닫힙니다. 닫히지 않으면 <a href="/?tab=office">여기를 클릭</a>하세요.</p>
+            <script>
+              try {{
+                if (window.opener) {{
+                  window.opener.postMessage({{ type: "gmail_oauth_connected", email: {json.dumps(email)} }}, "*");
+                  setTimeout(() => window.close(), 800);
+                }} else {{
+                  setTimeout(() => {{ window.location.href = "/?tab=office"; }}, 1200);
+                }}
+              }} catch (e) {{}}
+            </script>
+            </body></html>"""
+        )
+    except Exception as exc:
+        return HTMLResponse(
+            f"""<!doctype html><html lang="ko"><meta charset="utf-8"><body style="font-family:sans-serif;padding:32px;background:#f8fafc;color:#0f172a">
+            <h2 style="color:#be123c">Gmail OAuth 연결 실패</h2>
+            <pre style="background:#fff;padding:12px;border:1px solid #e2e8f0;border-radius:8px;white-space:pre-wrap">{str(exc)}</pre>
+            <p><a href="/?tab=office">AI 오피스로 돌아가기</a></p>
+            </body></html>""",
+            status_code=400,
+        )
+
+
 @router.post("/email-bridge/test", dependencies=[Depends(require_auth)])
 async def test_email_bridge() -> dict[str, Any]:
     from app.email_bridge import test_email_bridge_connection
@@ -1282,11 +1436,22 @@ async def test_email_bridge() -> dict[str, Any]:
     return await test_email_bridge_connection()
 
 
+class EmailTestSendRequest(BaseModel):
+    to_addr: str = Field(default="", max_length=200)
+
+
+@router.post("/email-bridge/test-send", dependencies=[Depends(require_auth)])
+async def test_send_email_bridge(payload: EmailTestSendRequest | None = None) -> dict[str, Any]:
+    from app.email_bridge import send_test_email
+
+    return await send_test_email(to_addr=(payload.to_addr if payload else ""))
+
+
 @router.post("/email-bridge/sync", dependencies=[Depends(require_queue_caller)])
 async def trigger_email_bridge_sync() -> dict[str, Any]:
     from app.email_bridge import sync_email_bridge
 
-    return await sync_email_bridge()
+    return await sync_email_bridge(force_scan=True)
 
 
 @router.post("/email-bridge/simulate-inbox", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_queue_caller)])

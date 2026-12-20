@@ -48,8 +48,9 @@ class Settings(BaseSettings):
     # Office simulator fallback (keep False in production so unreachable peers surface real errors)
     use_mock_agents: bool = False
 
-    # Email Bridge (SMTP send work-order + IMAP INBOX receive + Drafts answer save)
+    # Email Bridge (Gmail REST API OR SMTP/IMAP)
     email_bridge_enabled: bool = False
+    email_bridge_mode: str = "imap_smtp"  # "imap_smtp" | "gmail_api"
     email_bridge_imap_host: str = ""
     email_bridge_imap_port: int = 993
     email_bridge_smtp_host: str = ""
@@ -60,6 +61,9 @@ class Settings(BaseSettings):
     email_bridge_drafts_folder: str = ""
     email_bridge_inbox_folder: str = "INBOX"
     email_bridge_subject_prefix: str = "[AI-OFFICE:"
+    email_bridge_gmail_client_id: str = ""
+    email_bridge_gmail_client_secret: str = ""
+    email_bridge_gmail_refresh_token: str = ""
 
     @property
     def timezone(self) -> ZoneInfo:

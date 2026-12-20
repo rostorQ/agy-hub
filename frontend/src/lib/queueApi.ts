@@ -180,6 +180,7 @@ export const queueApi = {
   getEmailBridgeStatus: () =>
     queueFetch<{
       enabled: boolean;
+      mode?: "imap_smtp" | "gmail_api";
       configured: boolean;
       imap_host: string;
       imap_port: number;
@@ -194,6 +195,9 @@ export const queueApi = {
       drafts_count: number;
       drafts_uidnext: number;
       inbox_folder: string;
+      gmail_client_id?: string;
+      has_gmail_client_secret?: boolean;
+      has_gmail_refresh_token?: boolean;
       answer_marker: string;
       recent_deliveries: Array<{
         id: string;
@@ -208,6 +212,7 @@ export const queueApi = {
 
   updateEmailBridgeConfig: (body: {
     enabled?: boolean;
+    mode?: "imap_smtp" | "gmail_api";
     imap_host?: string;
     imap_port?: number;
     smtp_host?: string;
@@ -218,9 +223,15 @@ export const queueApi = {
     clear_password?: boolean;
     drafts_folder?: string;
     inbox_folder?: string;
+    gmail_client_id?: string;
+    gmail_client_secret?: string;
+    clear_gmail_client_secret?: boolean;
+    gmail_refresh_token?: string;
+    clear_gmail_refresh_token?: boolean;
   }) =>
     queueFetch<{
       enabled: boolean;
+      mode?: "imap_smtp" | "gmail_api";
       configured: boolean;
       imap_host: string;
       imap_port: number;
@@ -232,17 +243,43 @@ export const queueApi = {
       has_password: boolean;
       drafts_folder: string;
       inbox_folder: string;
+      gmail_client_id?: string;
+      has_gmail_client_secret?: boolean;
+      has_gmail_refresh_token?: boolean;
     }>("/email-bridge/config", { method: "PUT", body: JSON.stringify(body) }),
+
+  getGmailOAuthUrl: () =>
+    queueFetch<{
+      ok: boolean;
+      auth_url: string;
+      redirect_uri: string;
+      state: string;
+    }>("/email-bridge/gmail/auth-url"),
 
   testEmailBridge: () =>
     queueFetch<{
       ok: boolean;
+      mode?: string;
+      email?: string;
       drafts_folder?: string;
       drafts_count?: number;
       drafts_uidnext?: number;
       smtp_host?: string;
       error?: string;
     }>("/email-bridge/test", { method: "POST" }),
+
+  testSendEmailBridge: (to_addr = "") =>
+    queueFetch<{
+      ok: boolean;
+      mode?: string;
+      to?: string;
+      subject?: string;
+      smtp_host?: string;
+      error?: string;
+    }>("/email-bridge/test-send", {
+      method: "POST",
+      body: JSON.stringify({ to_addr }),
+    }),
 
   syncEmailBridge: () =>
     queueFetch<{

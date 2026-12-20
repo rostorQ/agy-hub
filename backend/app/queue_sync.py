@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import dataclass
 import json
 import logging
+import re
 from typing import Any
 import uuid
 
@@ -56,6 +57,314 @@ def is_email_bridge_agent(agent: dict[str, Any]) -> bool:
     return str(agent.get("conn_type") or "").strip() == "이메일브릿지" or str(agent.get("endpoint") or "").strip().startswith("mailto:")
 
 
+# ---------------------------------------------------------------------------
+# Peer Directory Injection & [DELEGATE:<agent>] Chained Handoff Parser
+# ---------------------------------------------------------------------------
+
+DELEGATE_MARKER_HEADER = "[동료 에이전트 목록 및 연쇄 위임 규칙]"
+DELEGATE_TAG_RE = re.compile(
+    r"^\s*\[DELEGATE\s*[:：]\s*@?([^\]]+)\]\s*(.*)$",
+    re.IGNORECASE,
+)
+MAX_DELEGATION_DEPTH = 4
+
+_KOREAN_AGENT_ALIASES: dict[str, str] = {
+    "피클": "pickle",
+    "pickle": "pickle",
+    "뮤즈": "muse",
+    "muse": "muse",
+    "마누스": "manus",
+    "manus": "manus",
+    "버드": "bird",
+    "bird": "bird",
+    "에이닷올": "adot_all",
+    "에이닷": "adot_all",
+    "adot_all": "adot_all",
+    "adotall": "adot_all",
+    "이음큐브": "eum_cube",
+    "eum_cube": "eum_cube",
+    "eumcube": "eum_cube",
+    "인스팅트": "instinct",
+    "instinct": "instinct",
+}
+
+
+async def _load_enabled_office_agents() -> list[dict[str, Any]]:
+    try:
+        async with get_db() as db:
+            cur = await db.execute(
+                """
+                SELECT id, name, role, preset_key, conn_type, endpoint, enabled
+                FROM office_agents
+                WHERE enabled = 1
+                ORDER BY id ASC
+                """
+            )
+            rows = await cur.fetchall()
+            await cur.close()
+        return [dict(r) for r in rows]
+    except Exception as exc:
+        logger.debug("Failed to load office_agents for peer directory: %s", exc)
+        return []
+
+
+async def build_peer_directory_prompt(exclude_role_tag: str = "") -> str:
+    """Build a concise directory of active Office agents + [DELEGATE:id] syntax rules."""
+    agents = await _load_enabled_office_agents()
+    if not agents:
+        return ""
+    ex = (exclude_role_tag or "").strip().lower()
+    entries: list[str] = []
+    for ag in agents:
+        aid = str(ag.get("id") or "").strip()
+        preset = str(ag.get("preset_key") or "").strip().lower()
+        name = str(ag.get("name") or aid).strip()
+        role = str(ag.get("role") or "").strip()
+        conn = str(ag.get("conn_type") or "").strip()
+        slug = preset if preset in EXTERNAL_BRIDGE_REGISTRY else aid.lower()
+        if ex and (ex == slug or ex == aid.lower() or ex == preset):
+            continue
+        desc = f"{name} · {role}" if role else name
+        if conn:
+            desc += f" ({conn})"
+        entries.append(f"- {slug}: {desc}")
+
+    if not entries:
+        return ""
+
+    return "\n".join(
+        [
+            DELEGATE_MARKER_HEADER,
+            "현재 AI 오피스에 등록된 동료 에이전트:",
+            *entries,
+            "",
+            "본인의 작업을 마친 뒤 다른 동료 에이전트에게 후속 작업을 넘겨야 한다면,",
+            "답변 본문에 본인의 결과값을 정리한 뒤 맨 아래에 아래 형식으로 작성하세요 (여러 명 가능):",
+            "[DELEGATE:에이전트ID] 넘길 작업 지시 내용",
+            "(예: [DELEGATE:muse] EV9 최신 제원과 가격표를 정리해줘)",
+            "※ AI Hub가 이 태그를 자동으로 읽어 본인의 답변 결과와 함께 해당 에이전트 큐에 연쇄 작업을 등록합니다.",
+        ]
+    )
+
+
+def parse_delegation_commands(text: str) -> tuple[str, list[dict[str, str]]]:
+    """Extract `[DELEGATE:<target>] <instruction>` commands from an agent's answer.
+    Returns (clean_answer_without_delegate_tags, list of {target, instruction}).
+    """
+    lines = (text or "").replace("\r\n", "\n").splitlines()
+    clean_lines: list[str] = []
+    commands: list[dict[str, str]] = []
+    current_cmd: dict[str, str] | None = None
+
+    for line in lines:
+        m = DELEGATE_TAG_RE.match(line)
+        if m:
+            if current_cmd and current_cmd["instruction"].strip():
+                commands.append(
+                    {
+                        "target": current_cmd["target"].strip(),
+                        "instruction": current_cmd["instruction"].strip(),
+                    }
+                )
+            current_cmd = {
+                "target": m.group(1).strip(),
+                "instruction": m.group(2).strip(),
+            }
+            continue
+
+        if current_cmd is not None:
+            # Stop absorbing continuation lines on blank separator or markdown heading
+            if not line.strip() or line.lstrip().startswith("#") or line.strip().startswith("---"):
+                if current_cmd["instruction"].strip():
+                    commands.append(
+                        {
+                            "target": current_cmd["target"].strip(),
+                            "instruction": current_cmd["instruction"].strip(),
+                        }
+                    )
+                current_cmd = None
+                clean_lines.append(line)
+            else:
+                current_cmd["instruction"] = (
+                    f"{current_cmd['instruction']}\n{line.strip()}"
+                    if current_cmd["instruction"]
+                    else line.strip()
+                )
+        else:
+            clean_lines.append(line)
+
+    if current_cmd and current_cmd["instruction"].strip():
+        commands.append(
+            {
+                "target": current_cmd["target"].strip(),
+                "instruction": current_cmd["instruction"].strip(),
+            }
+        )
+
+    return "\n".join(clean_lines).strip(), commands
+
+
+def _resolve_target_agent(
+    raw_target: str,
+    agents: list[dict[str, Any]],
+) -> tuple[dict[str, Any] | None, str]:
+    """Match a target token (ID, preset_key, or Korean/English name) to an enabled Office agent."""
+    tok = (raw_target or "").strip().lstrip("@").lower()
+    if not tok:
+        return None, ""
+    alias_slug = _KOREAN_AGENT_ALIASES.get(tok, tok)
+
+    # 1) Exact match on id or preset_key
+    for ag in agents:
+        aid = str(ag.get("id") or "").strip().lower()
+        preset = str(ag.get("preset_key") or "").strip().lower()
+        if tok in (aid, preset) or alias_slug in (aid, preset):
+            slug = preset if preset in EXTERNAL_BRIDGE_REGISTRY else aid
+            return ag, slug
+
+    # 2) Name substring match (e.g. "뮤즈" -> "뮤즈 (Meta)")
+    for ag in agents:
+        name = str(ag.get("name") or "").strip().lower()
+        if tok in name or alias_slug in name:
+            aid = str(ag.get("id") or "").strip().lower()
+            preset = str(ag.get("preset_key") or "").strip().lower()
+            slug = preset if preset in EXTERNAL_BRIDGE_REGISTRY else aid
+            return ag, slug
+
+    # 3) Fallback to known external slug even if not yet registered as an Office card
+    if alias_slug in EXTERNAL_BRIDGE_REGISTRY:
+        return None, alias_slug
+    return None, tok
+
+
+def _extract_delegation_depth(parent_run_id: str | None) -> int:
+    m = re.search(r"\|d(\d+)$", str(parent_run_id or ""))
+    return int(m.group(1)) if m else 0
+
+
+async def process_answer_delegations(
+    parent_order: dict[str, Any],
+    result_markdown: str,
+    *,
+    actor: str = "",
+) -> list[dict[str, Any]]:
+    """Parse `[DELEGATE:<target>]` directives from a completed work order's answer,
+    enqueue chained child work orders into queue-db with the parent's answer attached,
+    and automatically dispatch them (Email Bridge / DB Bridge / Internal Peer).
+    """
+    clean_answer, commands = parse_delegation_commands(result_markdown)
+    if not commands:
+        return []
+
+    parent_id = str(parent_order.get("id") or "").strip()
+    parent_role = str(parent_order.get("role_tag") or "general").strip().lower()
+    depth = _extract_delegation_depth(parent_order.get("parent_run_id"))
+    if depth >= MAX_DELEGATION_DEPTH:
+        logger.warning("Delegation depth limit (%s) reached at %s; skipping further handoffs", MAX_DELEGATION_DEPTH, parent_id)
+        return []
+
+    agents = await _load_enabled_office_agents()
+    base_run = re.sub(r"\|d\d+$", "", str(parent_order.get("parent_run_id") or parent_id))
+    next_run_id = f"{base_run}|d{depth + 1}"
+    parent_title = str(parent_order.get("title") or "이전 작업").strip()
+
+    from app.routers.work_orders import _log_event
+
+    spawned: list[dict[str, Any]] = []
+    for idx, cmd in enumerate(commands[:5], start=1):
+        ag, target_slug = _resolve_target_agent(cmd["target"], agents)
+        if not target_slug:
+            continue
+        # Prevent self-delegation loop
+        if target_slug == parent_role or (ag and str(ag.get("id") or "").lower() == (actor or "").lower()):
+            logger.info("Skipping self-delegation from %s to %s", parent_role, target_slug)
+            continue
+
+        instruction = cmd["instruction"].strip()
+        if not instruction:
+            continue
+
+        # Compose chained prompt with parent result context
+        parts = [
+            f"[연쇄 위임 작업 — 발신: @{parent_role} / 원본 작업: {parent_id}]",
+            instruction,
+        ]
+        if clean_answer:
+            parts.extend(
+                [
+                    "",
+                    f"[이전 에이전트(@{parent_role}) 수행 결과]",
+                    clean_answer[:4000],
+                ]
+            )
+        chained_prompt = "\n".join(parts)
+
+        is_ext = False
+        use_email = False
+        email_to = ""
+        agent_name = target_slug
+        if ag:
+            is_ext, ext_slug = is_external_queue_agent(ag)
+            if is_ext and ext_slug:
+                target_slug = ext_slug
+            use_email = is_email_bridge_agent(ag)
+            ep = str(ag.get("endpoint") or "").strip()
+            if ep.startswith("mailto:"):
+                email_to = ep[len("mailto:") :].strip()
+            agent_name = str(ag.get("name") or target_slug)
+
+        child_title = f"[위임 ← @{parent_role}] {instruction.splitlines()[0][:80]}"
+        child_order = await enqueue_external_work_order(
+            title=child_title,
+            prompt=chained_prompt,
+            role_tag=target_slug,
+            source_type="delegation_chain",
+            source_id=next_run_id,
+            agent_name=agent_name,
+            cost_tier=str(parent_order.get("cost_tier") or "oauth_free"),
+            input_files=list(parent_order.get("input_files") or []),
+            revision_key=f"{parent_id}:{idx}:{target_slug}",
+            save_email_draft=use_email,
+            email_to=email_to,
+        )
+
+        dispatched_task_id: str | None = None
+        if ag and not is_ext:
+            try:
+                dispatched_task_id = await dispatch_work_order_to_office(
+                    child_order,
+                    upstream_output=clean_answer[:4000],
+                )
+            except Exception as exc:
+                logger.warning("Failed to dispatch delegated order %s to internal agent %s: %s", child_order["id"], target_slug, exc)
+
+        spawned.append(
+            {
+                "order_id": child_order["id"],
+                "target_agent": target_slug,
+                "agent_name": agent_name,
+                "via": "email_bridge" if use_email else ("db_bridge" if is_ext else "office_peer"),
+                "dispatched_task_id": dispatched_task_id,
+                "instruction": instruction[:200],
+            }
+        )
+
+    if spawned:
+        await _log_event(
+            parent_id,
+            "delegated",
+            actor or parent_role,
+            {"depth": depth + 1, "spawned": spawned},
+        )
+        await broker.publish(
+            "queue.delegated",
+            {"parent_order_id": parent_id, "from": parent_role, "spawned": spawned},
+        )
+        await broker.publish("office.updated", {"delegated_from": parent_id, "count": len(spawned)})
+
+    return spawned
+
+
 async def enqueue_external_work_order(
     *,
     title: str,
@@ -84,6 +393,16 @@ async def enqueue_external_work_order(
     order_id = f"wo_{uuid.uuid4().hex[:8]}"
     files = [f.strip() for f in (input_files or []) if f and f.strip()]
     clean_title = title.strip()[:140] or f"[{agent_name or role_tag}] 외부 작업 요청"
+    normalized_role = role_tag.strip().lower() or "external"
+
+    # Build peer directory block so external agents know how to chain work via [DELEGATE:id]
+    peer_block = ""
+    if DELEGATE_MARKER_HEADER not in prompt:
+        peer_block = await build_peer_directory_prompt(exclude_role_tag=normalized_role)
+
+    stored_prompt = prompt.strip()
+    if peer_block and not save_email_draft:
+        stored_prompt = f"{stored_prompt}\n\n{peer_block}"
 
     await queue_db.execute(
         """
@@ -100,8 +419,8 @@ async def enqueue_external_work_order(
             idem,
             source_id,
             clean_title,
-            prompt.strip(),
-            role_tag.strip().lower() or "external",
+            stored_prompt,
+            normalized_role,
             cost_tier,
             json.dumps(files, ensure_ascii=False),
             1 if require_approval else 0,
@@ -158,6 +477,7 @@ async def enqueue_external_work_order(
             prompt=prompt.strip(),
             input_files=files,
             to_addr=email_to,
+            peer_directory_block=peer_block,
         )
         order["email_dispatch"] = mail_res
 
@@ -215,6 +535,10 @@ async def mark_linked_work_order_completed(
 
         output_ref = updated_order.get("output_file_path") or str(_queue_root() / "done" / f"{order_id}.md")
         await _unlock_dependent_orders(order_id, output_ref, upstream_output=result_markdown.strip())
+        try:
+            await process_answer_delegations(updated_order, result_markdown.strip(), actor=actor)
+        except Exception as exc:
+            logger.warning("Delegation chain processing failed for %s: %s", order_id, exc)
 
 
 _ROLE_TAG_HINTS: dict[str, list[str]] = {
