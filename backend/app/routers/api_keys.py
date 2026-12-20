@@ -9,7 +9,7 @@ from app.security import generate_api_key, require_auth
 
 router = APIRouter(prefix="/api/keys", tags=["api_keys"], dependencies=[Depends(require_auth)])
 
-VALID_SCOPES = {"push:write", "agy:worker"}
+VALID_SCOPES = {"push:write", "agy:worker", "ops:exec"}
 
 
 class CreateApiKeyRequest(BaseModel):

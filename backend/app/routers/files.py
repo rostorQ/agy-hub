@@ -174,22 +174,24 @@ async def sign_file_url(payload: SignFileRequest) -> dict:
     }
 
 
+_ACTIVE_XSS_EXTENSIONS = {".html", ".htm", ".xhtml", ".svg", ".xml", ".js", ".mjs", ".cjs", ".swf"}
+
+
+def _safe_file_response(target: Path) -> FileResponse:
+    """Serve files safely: force download + CSP sandbox on active/scriptable extensions to prevent Stored XSS."""
+    headers: dict[str, str] = {"X-Content-Type-Options": "nosniff"}
+    if target.suffix.lower() in _ACTIVE_XSS_EXTENSIONS:
+        headers["Content-Security-Policy"] = "sandbox"
+        return FileResponse(target, filename=target.name, headers=headers)
+    return FileResponse(target, headers=headers)
+
+
 @router.get("/artifact/{rel_path:path}")
 async def serve_artifact(rel_path: str, request: Request) -> FileResponse:
     await _require_file_access(request, rel_path)
     base = Path(settings.workspace_work_dir)
-    try:
-        target = _safe_resolve(base, rel_path)
-    except HTTPException as exc:
-        if exc.status_code == status.HTTP_404_NOT_FOUND and "/" in rel_path:
-            fallback_name = Path(rel_path).name
-            if fallback_name:
-                target = _safe_resolve(base, fallback_name)
-            else:
-                raise
-        else:
-            raise
-    return FileResponse(target)
+    target = _safe_resolve(base, rel_path)
+    return _safe_file_response(target)
 
 
 @router.delete("/artifact/{rel_path:path}", dependencies=[Depends(require_auth)])
@@ -219,7 +221,7 @@ async def delete_artifact(rel_path: str) -> dict:
 async def serve_upload(rel_path: str, request: Request) -> FileResponse:
     await _require_file_access(request, rel_path)
     target = _safe_resolve(Path(settings.workspace_work_dir), rel_path)
-    return FileResponse(target)
+    return _safe_file_response(target)
 
 
 @router.delete("/upload/{rel_path:path}", dependencies=[Depends(require_auth)])

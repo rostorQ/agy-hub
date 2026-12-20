@@ -1,3 +1,5 @@
+import { requestJson } from "./api";
+
 export type OfficeConnType = "A2A" | "MCP" | "브릿지" | "커넥터";
 export type OfficeAgentStatus = "idle" | "working" | "input-required" | "paused" | "failed";
 export type OfficeTaskState =
@@ -65,25 +67,18 @@ export interface OfficeArtifact {
 }
 
 async function officeFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`/api/office${path}`, {
-    credentials: "same-origin",
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers ?? {}),
-    },
-    ...init,
-  });
-  if (!res.ok) {
-    let detail = `HTTP ${res.status}`;
-    try {
-      const data = (await res.json()) as { detail?: string };
-      if (data.detail) detail = data.detail;
-    } catch {
-      // ignore
-    }
-    throw new Error(detail);
-  }
-  return (await res.json()) as T;
+  return requestJson<T>(`/api/office${path}`, init);
+}
+
+export interface OfficeArtifactVersion {
+  id: number;
+  artifact_id: string;
+  task_id: string;
+  version_no: number;
+  title: string;
+  content: string;
+  note: string;
+  created_at: string;
 }
 
 export interface OfficeApprovalItem {
@@ -169,6 +164,10 @@ export const officeApi = {
     officeFetch<OfficeTask>("/tasks", { method: "POST", body: JSON.stringify(body) }),
   getTaskEvents: (taskId: string) =>
     officeFetch<OfficeTaskEvent[]>(`/tasks/${encodeURIComponent(taskId)}/events`),
+  cancelTask: (taskId: string) =>
+    officeFetch<{ ok: boolean; id: string; state: string }>(`/tasks/${encodeURIComponent(taskId)}/cancel`, { method: "POST" }),
+  retryTask: (taskId: string) =>
+    officeFetch<{ ok: boolean; id: string; state: string }>(`/tasks/${encodeURIComponent(taskId)}/retry`, { method: "POST" }),
   deleteTask: (taskId: string) =>
     officeFetch<{ ok: boolean; id: string }>(`/tasks/${encodeURIComponent(taskId)}`, { method: "DELETE" }),
 
@@ -196,6 +195,25 @@ export const officeApi = {
     ),
 
   getGuardrailsStatus: () => officeFetch<OfficeGuardrailsStatus>("/guardrails/status"),
+  updateAgentQuota: (
+    agentId: string,
+    body: {
+      max_concurrency?: number;
+      daily_token_limit?: number;
+      run_token_limit?: number;
+      daily_cost_limit_usd?: number;
+    }
+  ) =>
+    officeFetch<{
+      agent_id: string;
+      max_concurrency: number;
+      daily_token_limit: number;
+      run_token_limit: number;
+      daily_cost_limit_usd: number;
+    }>(`/guardrails/quota/${encodeURIComponent(agentId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
   toggleKillSwitch: (active: boolean, reason = "operator") =>
     officeFetch<{ kill_switch_on: boolean; reason: string; cancelled_tasks: number }>(
       "/system/kill-switch",
@@ -203,6 +221,15 @@ export const officeApi = {
     ),
 
   getArtifacts: () => officeFetch<OfficeArtifact[]>("/artifacts"),
+  getArtifactVersions: (id: string) =>
+    officeFetch<OfficeArtifactVersion[]>(`/artifacts/${encodeURIComponent(id)}/versions`),
+  restoreArtifactVersion: (artifactId: string, versionId: number) =>
+    officeFetch<{ ok: boolean; artifact_id: string; version_no: number }>(
+      `/artifacts/${encodeURIComponent(artifactId)}/versions/${versionId}/restore`,
+      { method: "POST" }
+    ),
+  artifactDownloadUrl: (id: string, format: "md" | "html" = "md") =>
+    `/api/office/artifacts/${encodeURIComponent(id)}/download?format=${format}`,
   deleteArtifact: (id: string) =>
     officeFetch<{ ok: boolean; id: string }>(`/artifacts/${encodeURIComponent(id)}`, { method: "DELETE" }),
 

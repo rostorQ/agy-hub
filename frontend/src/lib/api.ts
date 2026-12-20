@@ -237,7 +237,7 @@ export class ApiError extends Error {
   }
 }
 
-async function requestJson<T>(
+export async function requestJson<T>(
   url: string,
   init?: RequestInit,
   options?: { timeoutMs?: number; skipAuthEvent?: boolean }
@@ -263,6 +263,7 @@ async function requestJson<T>(
   }, timeoutMs);
 
   let res: Response;
+  const isFormData = typeof FormData !== "undefined" && init?.body instanceof FormData;
   try {
     res = await fetch(url, {
       credentials: "same-origin",
@@ -270,7 +271,7 @@ async function requestJson<T>(
       ...init,
       signal: controller.signal,
       headers: {
-        "Content-Type": "application/json",
+        ...(isFormData ? {} : { "Content-Type": "application/json" }),
         ...(init?.headers ?? {}),
       },
     });
@@ -681,11 +682,42 @@ export async function fetchTextPreview(
   if (!res.ok) {
     throw new ApiError(`파일을 불러오지 못했습니다. (${res.status})`, res.status);
   }
-  const text = await res.text();
-  if (text.length > maxBytes) {
-    return { text: text.slice(0, maxBytes), truncated: true };
+  if (!res.body) {
+    const text = await res.text();
+    if (text.length > maxBytes) {
+      return { text: text.slice(0, maxBytes), truncated: true };
+    }
+    return { text, truncated: false };
   }
-  return { text, truncated: false };
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  let total = 0;
+  let truncated = false;
+  const parts: string[] = [];
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      if (total + value.byteLength > maxBytes) {
+        const remain = Math.max(0, maxBytes - total);
+        if (remain > 0) {
+          parts.push(decoder.decode(value.subarray(0, remain), { stream: false }));
+        }
+        truncated = true;
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      total += value.byteLength;
+      parts.push(decoder.decode(value, { stream: true }));
+    }
+    if (!truncated) {
+      parts.push(decoder.decode());
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return { text: parts.join(""), truncated };
 }
 
 export function signFileUrl(

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
+import hmac
 import json
 import re
 from typing import Any
@@ -52,7 +53,7 @@ def validate_safe_command(command: str) -> str | None:
 
 
 async def require_ops_caller(request: Request) -> dict:
-    """Allow authenticated UI session OR API key with agy:worker / ops:exec / push:write."""
+    """Allow authenticated UI session OR API key with agy:worker / ops:exec (never push:write)."""
     async with get_db() as db:
         if await is_request_authenticated(request, db):
             return {"actor": "web-user", "via": "session"}
@@ -68,7 +69,7 @@ async def require_ops_caller(request: Request) -> dict:
             await cur.close()
             if row and int(row["is_active"]) == 1:
                 scopes = {s.strip() for s in str(row["scopes"] or "").split(",") if s.strip()}
-                if scopes & {"agy:worker", "ops:exec", "push:write"}:
+                if scopes & {"agy:worker", "ops:exec"}:
                     await db.execute(
                         "UPDATE api_keys SET last_used_at = ? WHERE id = ?",
                         (settings.now_iso(), int(row["id"])),
@@ -80,6 +81,15 @@ async def require_ops_caller(request: Request) -> dict:
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="인증이 필요합니다. 로그인 세션 또는 API 키를 제공하세요.",
     )
+
+
+async def require_queue_caller(request: Request) -> dict:
+    """Allow authenticated session, agy:worker/ops:exec API key, OR internal PEER_TOKEN (for queue-mcp.js)."""
+    raw_token = extract_bearer_token(request)
+    peer_secret = (settings.peer_token or "").strip()
+    if raw_token and peer_secret and hmac.compare_digest(raw_token, peer_secret):
+        return {"actor": "internal-peer", "via": "peer_token"}
+    return await require_ops_caller(request)
 
 
 class OpsExecRequest(BaseModel):
@@ -474,11 +484,13 @@ async def ops_agent_claim(
             return {"command": None}
 
         cmd_id = int(row["id"])
-        await db.execute(
-            "UPDATE ops_commands SET status = 'running', agent_id = ?, started_at = ? WHERE id = ?",
+        upd = await db.execute(
+            "UPDATE ops_commands SET status = 'running', agent_id = ?, started_at = ? WHERE id = ? AND status = 'queued'",
             (agent_id, now_iso, cmd_id),
         )
         await db.commit()
+        if upd.rowcount == 0:
+            return {"command": None}
 
         upd_cur = await db.execute("SELECT * FROM ops_commands WHERE id = ?", (cmd_id,))
         cmd = _row_to_cmd(await upd_cur.fetchone())

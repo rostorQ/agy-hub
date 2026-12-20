@@ -148,7 +148,10 @@ async def expire_overdue_handoffs() -> list[dict[str, Any]]:
         if expired_items:
             await db.commit()
 
+    from app.queue_sync import cancel_linked_work_order
+
     for item in expired_items:
+        await cancel_linked_work_order("bridge_handoff", item["id"], reason="핸드오프 만료(timeout)")
         await broker.publish("handoff-timeout", item)
     return expired_items
 

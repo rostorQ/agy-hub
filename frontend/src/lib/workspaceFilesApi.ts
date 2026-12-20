@@ -1,3 +1,5 @@
+import { requestJson } from "./api";
+
 export interface WorkspaceEntry {
   name: string;
   path: string;
@@ -21,21 +23,7 @@ export interface WorkspaceReadResponse {
 }
 
 async function wsFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`/api/files/ws${path}`, {
-    credentials: "same-origin",
-    ...init,
-  });
-  if (!res.ok) {
-    let detail = `HTTP ${res.status}`;
-    try {
-      const data = (await res.json()) as { detail?: string };
-      if (data.detail) detail = data.detail;
-    } catch {
-      // ignore
-    }
-    throw new Error(detail);
-  }
-  return (await res.json()) as T;
+  return requestJson<T>(`/api/files/ws${path}`, init, { timeoutMs: 60_000 });
 }
 
 export const workspaceFilesApi = {

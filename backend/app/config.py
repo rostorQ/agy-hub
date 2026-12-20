@@ -19,6 +19,8 @@ class Settings(BaseSettings):
     app_domain: str = "localhost"
 
     database_path: str = "/data/app.db"
+    queue_database_url: str = ""
+    queue_sqlite_path: str = ""
     app_static_dir: str = "/app/static"
 
     app_pin_hash: str = ""
@@ -60,6 +62,12 @@ class Settings(BaseSettings):
     @property
     def db_path(self) -> Path:
         return Path(self.database_path)
+
+    @property
+    def resolved_queue_sqlite_path(self) -> Path:
+        if self.queue_sqlite_path.strip():
+            return Path(self.queue_sqlite_path.strip())
+        return self.db_path.with_name("queue.db")
 
     @property
     def static_dir(self) -> Path:

@@ -87,6 +87,7 @@ interface AgyConsoleViewProps {
   pendingContinue: { worker: string; conversationId: string } | null;
   onPendingContinueConsumed: () => void;
   onJobsChanged?: () => void;
+  onOpenOffice?: (sub?: string) => void;
   onNotify: (title: string, subtitle: string, variant?: "success" | "error") => void;
 }
 
@@ -251,6 +252,7 @@ export function AgyConsoleView({
   pendingContinue,
   onPendingContinueConsumed,
   onJobsChanged,
+  onOpenOffice,
   onNotify,
 }: AgyConsoleViewProps) {
   const [jobs, setJobs] = useState<AgyJob[]>([]);
@@ -1235,9 +1237,29 @@ export function AgyConsoleView({
                   </div>
                 </div>
                 {lastDelegation.kind === "handoff" && (
-                  <p className="text-[11px] text-teal-800">
-                    외부 에이전트 실행 결과를 <b>오피스 › 결재·핸드오프</b>에 등록하면 최종 보고서로 자동 저장됩니다.
-                  </p>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-teal-800">
+                    <span>
+                      전용 작업큐(<code>{lastDelegation.work_order_id ?? lastDelegation.id}</code>)에 자동 등록되었습니다.
+                    </span>
+                    {onOpenOffice && (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => onOpenOffice("approvals")}
+                          className="rounded-lg bg-teal-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-teal-800"
+                        >
+                          결재·핸드오프 열기
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onOpenOffice("queue")}
+                          className="rounded-lg border border-teal-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-teal-800 hover:bg-teal-50"
+                        >
+                          공용 큐 보기
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 )}
               </div>
             )}
@@ -1598,12 +1620,12 @@ export function AgyConsoleView({
                             >
                               <Pencil className="h-3.5 w-3.5" />
                             </button>
-                            {(job.status === "failed" || job.status === "cancelled") && (
+                            {(job.status === "done" || job.status === "failed" || job.status === "cancelled") && (
                               <button
                                 type="button"
                                 disabled={retryingJobId === job.id}
                                 onClick={() => void handleRetry(job)}
-                                title="작업 재실행"
+                                title={job.status === "done" ? "같은 지시로 재생성" : "작업 재실행"}
                                 aria-label={`#${job.id} 작업 재실행`}
                                 className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 bg-surface text-slate-600 transition hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-45"
                               >
@@ -1714,6 +1736,21 @@ export function AgyConsoleView({
                                 <Copy className="h-3 w-3" />
                               )}
                               {copiedJobId === job.id ? "복사됨" : "응답 복사"}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const blob = new Blob([job.output_markdown || ""], { type: "text/markdown;charset=utf-8" });
+                                const url = URL.createObjectURL(blob);
+                                const a = document.createElement("a");
+                                a.href = url;
+                                a.download = `agy-job-${job.id}.md`;
+                                a.click();
+                                URL.revokeObjectURL(url);
+                              }}
+                              className="inline-flex h-7 items-center gap-1 rounded-lg border border-slate-200 bg-surface px-2 text-2xs font-medium text-slate-600 transition hover:border-slate-300 hover:bg-slate-50"
+                            >
+                              .md 저장
                             </button>
                           </div>
                         </div>
@@ -2062,6 +2099,16 @@ export function AgyConsoleView({
         maxWidth="sm"
       >
         <div className="space-y-4">
+          <div>
+            <p className="mb-1.5 text-xs font-semibold text-slate-700">검색</p>
+            <input
+              type="text"
+              value={jobSearch}
+              onChange={(e) => setJobSearch(e.target.value)}
+              placeholder="지시 내용 또는 응답 키워드 검색..."
+              className="w-full rounded-xl border border-slate-200 px-3 py-2 text-[16px] outline-none focus:border-slate-400 md:text-xs"
+            />
+          </div>
           <div>
             <p className="mb-2 text-xs font-semibold text-slate-700">워커</p>
             <div className="flex flex-wrap gap-1.5">

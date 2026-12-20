@@ -85,6 +85,23 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const toastPausedRef = useRef(false);
+  const [officePendingCount, setOfficePendingCount] = useState(0);
+
+  const openOfficeTab = useCallback((sub?: string) => {
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.set("tab", "office");
+      if (sub) {
+        url.searchParams.set("sub", sub);
+      }
+      window.history.replaceState({}, "", url.pathname + url.search);
+    } catch {
+      // ignore
+    }
+    setActiveTab("office");
+    setOfficeSignal((n) => n + 1);
+  }, []);
   const refreshTimerRef = useRef<number | null>(null);
   const esRef = useRef<EventSource | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
@@ -127,15 +144,37 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
     };
   }, []);
 
-  const showToast = useCallback((next: Omit<FloatingToast, "id">) => {
+  const scheduleToastDismiss = useCallback((ms = 4500) => {
     if (toastTimerRef.current) {
       window.clearTimeout(toastTimerRef.current);
     }
-    setToast({ ...next, id: Date.now() });
     toastTimerRef.current = window.setTimeout(() => {
-      setToast(null);
-    }, 4500);
+      if (!toastPausedRef.current) {
+        setToast(null);
+      }
+    }, ms);
   }, []);
+
+  const showToast = useCallback(
+    (next: Omit<FloatingToast, "id">) => {
+      setToast({ ...next, id: Date.now() });
+      scheduleToastDismiss(next.variant === "error" ? 6500 : 4500);
+    },
+    [scheduleToastDismiss]
+  );
+
+  const handleToastPauseChange = useCallback(
+    (paused: boolean) => {
+      toastPausedRef.current = paused;
+      if (paused && toastTimerRef.current) {
+        window.clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      } else if (!paused) {
+        scheduleToastDismiss(2500);
+      }
+    },
+    [scheduleToastDismiss]
+  );
 
   useEffect(() => {
     return () => {
@@ -276,14 +315,19 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
     }
   }, [loadSummary]);
 
-  // '/' shortcut focuses the top command/search bar
+  // '/' shortcut focuses the top command/search bar (or opens Cmd+K palette on narrow screens)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "/" || e.metaKey || e.ctrlKey || e.altKey) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       e.preventDefault();
-      searchInputRef.current?.focus();
+      const input = searchInputRef.current;
+      if (input && input.offsetParent !== null) {
+        input.focus();
+      } else {
+        setPaletteOpen(true);
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -439,6 +483,14 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
     es.addEventListener("handoff-ready", onOfficeEvent as EventListener);
     es.addEventListener("handoff-completed", onOfficeEvent as EventListener);
     es.addEventListener("handoff-timeout", onOfficeEvent as EventListener);
+    es.addEventListener("queue.created", onOfficeEvent as EventListener);
+    es.addEventListener("queue.claimed", onOfficeEvent as EventListener);
+    es.addEventListener("queue.completed", onOfficeEvent as EventListener);
+    es.addEventListener("queue.unlocked", onOfficeEvent as EventListener);
+    es.addEventListener("queue.requeued", onOfficeEvent as EventListener);
+    es.addEventListener("queue.dead", onOfficeEvent as EventListener);
+    es.addEventListener("queue.quality_rejected", onOfficeEvent as EventListener);
+    es.addEventListener("queue.updated", onOfficeEvent as EventListener);
 
     return () => {
       es.close();
@@ -494,7 +546,12 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
                   conversationId: convParam || "",
                 });
               }
-            } else if (tabParam === "artifacts" || tabParam === "settings") {
+            } else if (
+              tabParam === "artifacts" ||
+              tabParam === "settings" ||
+              tabParam === "office" ||
+              tabParam === "usage"
+            ) {
               setActiveTab(tabParam);
             }
           } catch {
@@ -650,9 +707,27 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
         group: "이동",
         label: "AI 오피스 (Command Center)",
         hint: "탭",
-        keywords: "office command center 에이전트 결재 작업큐 오피스",
+        keywords: "office command center 에이전트 오피스",
         icon: <LayoutGrid className="h-4 w-4" />,
-        run: () => setActiveTab("office"),
+        run: () => openOfficeTab("office"),
+      },
+      {
+        id: "nav-office-queue",
+        group: "이동",
+        label: "AI 오피스 › 공용 큐 (Work Orders)",
+        hint: "서브탭",
+        keywords: "queue work order 공용 큐 작업지시서 dag",
+        icon: <Inbox className="h-4 w-4" />,
+        run: () => openOfficeTab("queue"),
+      },
+      {
+        id: "nav-office-approvals",
+        group: "이동",
+        label: "AI 오피스 › 결재·핸드오프 함",
+        hint: "서브탭",
+        keywords: "approval handoff 결재 승인 핸드오프 브릿지",
+        icon: <ShieldCheck className="h-4 w-4" />,
+        run: () => openOfficeTab("approvals"),
       },
       {
         id: "nav-usage",
@@ -782,6 +857,7 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
           setToast(null);
         }}
         onDismiss={() => setToast(null)}
+        onPauseChange={handleToastPauseChange}
       />
 
       <CommandPalette
@@ -928,18 +1004,25 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
             <button
               type="button"
               onClick={() => setActiveTab("office")}
-              className={`flex items-center gap-2.5 rounded-control px-3 py-2 text-body-sm transition ${
+              className={`flex items-center justify-between rounded-control px-3 py-2 text-body-sm transition ${
                 activeTab === "office"
                   ? "bg-slate-900/[0.06] font-semibold text-slate-900"
                   : "font-medium text-slate-600 hover:bg-slate-100/80 hover:text-slate-900"
               }`}
             >
-              <LayoutGrid
-                className={`h-4 w-4 ${
-                  activeTab === "office" ? "text-slate-900" : "text-slate-400"
-                }`}
-              />
-              오피스
+              <span className="flex items-center gap-2.5">
+                <LayoutGrid
+                  className={`h-4 w-4 ${
+                    activeTab === "office" ? "text-slate-900" : "text-slate-400"
+                  }`}
+                />
+                오피스
+              </span>
+              {officePendingCount > 0 && (
+                <span className="rounded-full bg-amber-500 px-2 py-0.5 font-mono text-2xs font-semibold tabular-nums text-white">
+                  {officePendingCount}
+                </span>
+              )}
             </button>
 
             <button
@@ -1232,12 +1315,14 @@ export function DashboardShell({ onLocked }: DashboardShellProps) {
               pendingContinue={pendingAgyContinue}
               onPendingContinueConsumed={handlePendingAgyContinueConsumed}
               onJobsChanged={handleTopicsChanged}
+              onOpenOffice={openOfficeTab}
               onNotify={notifyAgy}
             />
           )}
           {activeTab === "office" && (
             <OfficeCommandCenterView
               refreshSignal={officeSignal}
+              onPendingCountChange={setOfficePendingCount}
               onNotify={notifyOffice}
             />
           )}

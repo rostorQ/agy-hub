@@ -7,7 +7,7 @@ import re
 from typing import Any, TypeVar
 
 from app.config import settings
-from app.db import get_db
+from app.db import get_db, get_setting, set_setting
 from app.events import broker
 
 T = TypeVar("T")
@@ -63,6 +63,71 @@ class GuardrailManager:
         self.quotas[agent_id] = quota
         # Reset semaphore if concurrency changed
         self._semaphores[agent_id] = asyncio.Semaphore(max(1, quota.max_concurrency))
+        try:
+            asyncio.get_running_loop().create_task(self._persist_quotas())
+        except RuntimeError:
+            pass
+
+    async def load_from_db(self) -> None:
+        """Restore persisted Kill Switch state and custom quotas across restarts."""
+        try:
+            async with get_db() as db:
+                raw_ks = await get_setting(db, "office_kill_switch")
+                if raw_ks:
+                    import json
+
+                    data = json.loads(raw_ks)
+                    self.kill_switch_on = bool(data.get("on", False))
+                    self.kill_reason = str(data.get("reason") or "")
+                raw_q = await get_setting(db, "office_custom_quotas")
+                if raw_q:
+                    import json
+
+                    qmap = json.loads(raw_q)
+                    if isinstance(qmap, dict):
+                        for aid, cfg in qmap.items():
+                            if isinstance(cfg, dict):
+                                self.quotas[str(aid)] = AgentQuota(
+                                    max_concurrency=int(cfg.get("max_concurrency", 2)),
+                                    daily_token_limit=int(cfg.get("daily_token_limit", 200_000)),
+                                    run_token_limit=int(cfg.get("run_token_limit", 40_000)),
+                                    daily_cost_limit_usd=float(cfg.get("daily_cost_limit_usd", 5.0)),
+                                )
+        except Exception:
+            pass
+
+    async def _persist_kill_switch(self) -> None:
+        import json
+
+        try:
+            async with get_db() as db:
+                await set_setting(
+                    db,
+                    "office_kill_switch",
+                    json.dumps({"on": self.kill_switch_on, "reason": self.kill_reason}, ensure_ascii=False),
+                )
+                await db.commit()
+        except Exception:
+            pass
+
+    async def _persist_quotas(self) -> None:
+        import json
+
+        try:
+            payload = {
+                aid: {
+                    "max_concurrency": q.max_concurrency,
+                    "daily_token_limit": q.daily_token_limit,
+                    "run_token_limit": q.run_token_limit,
+                    "daily_cost_limit_usd": q.daily_cost_limit_usd,
+                }
+                for aid, q in self.quotas.items()
+            }
+            async with get_db() as db:
+                await set_setting(db, "office_custom_quotas", json.dumps(payload, ensure_ascii=False))
+                await db.commit()
+        except Exception:
+            pass
 
     def _sem(self, agent_id: str) -> asyncio.Semaphore:
         key = agent_id or "_default"
@@ -160,20 +225,39 @@ class GuardrailManager:
     async def trigger_kill_switch(self, reason: str = "operator") -> int:
         self.kill_switch_on = True
         self.kill_reason = reason
+        await self._persist_kill_switch()
         running = [t for t in list(self._tasks) if not t.done()]
         for task in running:
             task.cancel()
         if running:
             await asyncio.gather(*running, return_exceptions=True)
+
+        # Also cancel any active direct peer tasks on agy-1/2/3
+        peer_cancelled = 0
+        try:
+            from app.peer_direct import cancel_all_active_peer_tasks
+
+            peer_cancelled = await cancel_all_active_peer_tasks()
+        except Exception:
+            pass
+
+        total_cancelled = len(running) + peer_cancelled
         await broker.publish(
             "office.killed",
-            {"reason": reason, "cancelled_tasks": len(running), "kill_switch_on": True},
+            {"reason": reason, "cancelled_tasks": total_cancelled, "kill_switch_on": True},
         )
-        return len(running)
+        return total_cancelled
 
     async def reset_kill_switch(self) -> None:
         self.kill_switch_on = False
         self.kill_reason = ""
+        await self._persist_kill_switch()
+        try:
+            async with get_db() as db:
+                await db.execute("UPDATE office_agents SET status = 'idle' WHERE status = 'paused'")
+                await db.commit()
+        except Exception:
+            pass
         await broker.publish("office.updated", {"kill_switch_on": False})
 
 

@@ -111,7 +111,11 @@ def _row_to_message(row: Any) -> dict:
 
 
 def _build_fts_query(raw: str) -> str:
-    tokens = [t.replace('"', '""') for t in raw.strip().split() if t.strip()]
+    tokens: list[str] = []
+    for part in raw.strip().split():
+        cleaned = part.replace('"', "").strip()
+        if cleaned:
+            tokens.append(cleaned)
     if not tokens:
         return ""
     return " ".join(f'"{t}"*' for t in tokens)

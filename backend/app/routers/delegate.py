@@ -13,6 +13,7 @@ from app.adapters.bridge_adapters import (
 )
 from app.db import get_db
 from app.guardrails import guardrails
+from app.queue_sync import enqueue_external_work_order
 from app.routers.office import TaskCreateRequest, _row_to_agent, create_office_task
 from app.security import require_auth
 
@@ -145,9 +146,26 @@ async def delegate_to_external_agent(payload: DelegateRequest) -> dict[str, Any]
             ttl_minutes=payload.ttl_minutes,
             display_name_override=agent["name"],
         )
+        att_paths = [
+            str(a.get("saved_path") or a.get("path") or "").strip()
+            for a in payload.attachments
+            if str(a.get("saved_path") or a.get("path") or "").strip()
+        ]
+        wo = await enqueue_external_work_order(
+            title=payload.title.strip() or f"[{agent['name']}] {prompt.splitlines()[0][:60]}",
+            prompt=prompt,
+            role_tag=cls["slug"],
+            source_type="bridge_handoff",
+            source_id=handoff["id"],
+            agent_name=agent["name"],
+            cost_tier="standard",
+            input_files=att_paths,
+            require_approval=payload.require_approval,
+        )
         return {
             "kind": "handoff",
             "id": handoff["id"],
+            "work_order_id": wo["id"],
             "state": handoff["status"],
             "mode": "webhook",
             "agent_id": agent["id"],
@@ -164,9 +182,26 @@ async def delegate_to_external_agent(payload: DelegateRequest) -> dict[str, Any]
         ttl_minutes=payload.ttl_minutes,
         display_name_override=agent["name"],
     )
+    att_paths = [
+        str(a.get("saved_path") or a.get("path") or "").strip()
+        for a in payload.attachments
+        if str(a.get("saved_path") or a.get("path") or "").strip()
+    ]
+    wo = await enqueue_external_work_order(
+        title=payload.title.strip() or f"[{agent['name']}] {prompt.splitlines()[0][:60]}",
+        prompt=prompt,
+        role_tag=cls["slug"],
+        source_type="bridge_handoff",
+        source_id=handoff["id"],
+        agent_name=agent["name"],
+        cost_tier="oauth_free",
+        input_files=att_paths,
+        require_approval=payload.require_approval,
+    )
     return {
         "kind": "handoff",
         "id": handoff["id"],
+        "work_order_id": wo["id"],
         "state": handoff["status"],
         "mode": "manual_copy",
         "agent_id": agent["id"],

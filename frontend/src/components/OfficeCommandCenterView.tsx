@@ -1,21 +1,24 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity,
   AlertOctagon,
   Bot,
   CheckCircle2,
   ClipboardCheck,
   Copy,
+  Download,
   FileText,
+  History,
+  Inbox,
   LayoutGrid,
   ListTodo,
   Play,
   Plus,
   RefreshCw,
   RotateCcw,
-  Settings2,
   ShieldAlert,
   SlidersHorizontal,
+  Sparkles,
+  Square,
   Trash2,
   XCircle,
 } from "lucide-react";
@@ -24,10 +27,20 @@ import {
   bridgeApi,
 } from "../lib/bridgeApi";
 import {
+  CostTier,
+  QueueStatusInfo,
+  WorkOrder,
+  WorkOrderDetails,
+  WorkOrderStatus,
+  WorkflowTemplate,
+  queueApi,
+} from "../lib/queueApi";
+import {
   A2AStatusResponse,
   OfficeAgent,
   OfficeApprovalItem,
   OfficeArtifact,
+  OfficeArtifactVersion,
   OfficeConnType,
   OfficeEdge,
   OfficeGuardrailsStatus,
@@ -42,15 +55,35 @@ import {
   PEER_QUICK_ENDPOINTS,
   ROLE_TEMPLATES,
 } from "../lib/officePresets";
+import { confirmAction } from "../lib/confirm";
 import { OfficeCanvas } from "./office/OfficeCanvas";
 import { RichBody } from "./RichBody";
+import { Modal } from "./ui/Modal";
 
 interface OfficeCommandCenterViewProps {
   refreshSignal: number;
+  onPendingCountChange?: (count: number) => void;
   onNotify: (title: string, subtitle: string, variant?: "success" | "error") => void;
 }
 
-type OfficeSubTab = "office" | "tasks" | "approvals" | "agents" | "artifacts";
+type OfficeSubTab = "office" | "tasks" | "queue" | "approvals" | "agents" | "artifacts";
+
+const WORK_ORDER_STATUS_STYLE: Record<WorkOrderStatus, { label: string; badge: string }> = {
+  pending: { label: "대기(Inbox)", badge: "bg-blue-50 text-blue-700" },
+  blocked: { label: "선행 대기(DAG)", badge: "bg-slate-100 text-slate-600" },
+  working: { label: "작업 중(Lease)", badge: "bg-teal-50 text-[#0D9488]" },
+  review_pending: { label: "결재 대기", badge: "bg-amber-50 text-[#D97706]" },
+  completed: { label: "완료", badge: "bg-emerald-50 text-emerald-700" },
+  failed: { label: "실패", badge: "bg-rose-50 text-[#DC2626]" },
+  dead: { label: "Dead-Letter", badge: "bg-rose-100 text-rose-800" },
+  cancelled: { label: "취소됨", badge: "bg-slate-100 text-slate-500" },
+};
+
+const COST_TIER_STYLE: Record<CostTier, { label: string; badge: string }> = {
+  oauth_free: { label: "OAuth 무료", badge: "bg-emerald-50 text-emerald-700 border-emerald-200" },
+  standard: { label: "Standard", badge: "bg-amber-50 text-amber-700 border-amber-200" },
+  premium: { label: "Premium", badge: "bg-purple-50 text-purple-700 border-purple-200" },
+};
 
 const TASK_STATE_LABELS: Record<OfficeTaskState, { label: string; badge: string }> = {
   submitted: { label: "접수됨", badge: "bg-slate-100 text-slate-700" },
@@ -71,11 +104,42 @@ const ALL_STATES: Array<"all" | OfficeTaskState> = [
   "paused",
 ];
 
+const OFFICE_DRAFTS_KEY = "agy_hub_office_drafts_v1";
+const VALID_SUB_TABS: OfficeSubTab[] = ["office", "tasks", "queue", "approvals", "agents", "artifacts"];
+
+function loadSavedOfficeDrafts(): Record<string, unknown> {
+  try {
+    const raw = window.sessionStorage.getItem(OFFICE_DRAFTS_KEY);
+    return raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function getInitialSubTab(): OfficeSubTab {
+  try {
+    const sub = new URL(window.location.href).searchParams.get("sub") as OfficeSubTab | null;
+    if (sub && VALID_SUB_TABS.includes(sub)) return sub;
+  } catch {
+    // ignore
+  }
+  return "office";
+}
+
+function normalizeBridgeSlug(raw: string): string {
+  const s = raw.trim().toLowerCase();
+  if (s === "adotall") return "adot_all";
+  if (s === "eumcube") return "eum_cube";
+  return s || "pickle";
+}
+
 export function OfficeCommandCenterView({
   refreshSignal,
+  onPendingCountChange,
   onNotify,
 }: OfficeCommandCenterViewProps) {
-  const [subTab, setSubTab] = useState<OfficeSubTab>("office");
+  const savedDrafts = useMemo(() => loadSavedOfficeDrafts(), []);
+  const [subTab, setSubTab] = useState<OfficeSubTab>(getInitialSubTab);
   const [agents, setAgents] = useState<OfficeAgent[]>([]);
   const [edges, setEdges] = useState<OfficeEdge[]>([]);
   const [tasks, setTasks] = useState<OfficeTask[]>([]);
@@ -87,8 +151,8 @@ export function OfficeCommandCenterView({
   const [pendingSlotPos, setPendingSlotPos] = useState<{ x: number; y: number } | null>(null);
 
   // Task queue state
-  const [taskTitle, setTaskTitle] = useState("");
-  const [taskPrompt, setTaskPrompt] = useState("");
+  const [taskTitle, setTaskTitle] = useState(() => String(savedDrafts.taskTitle ?? ""));
+  const [taskPrompt, setTaskPrompt] = useState(() => String(savedDrafts.taskPrompt ?? ""));
   const [taskAgentId, setTaskAgentId] = useState<string>("");
   const [taskRequireApproval, setTaskRequireApproval] = useState(true);
   const [submittingTask, setSubmittingTask] = useState(false);
@@ -97,7 +161,9 @@ export function OfficeCommandCenterView({
   const [taskEvents, setTaskEvents] = useState<OfficeTaskEvent[]>([]);
 
   // Approvals state
-  const [commentsByTask, setCommentsByTask] = useState<Record<string, string>>({});
+  const [commentsByTask, setCommentsByTask] = useState<Record<string, string>>(
+    () => (savedDrafts.commentsByTask as Record<string, string>) ?? {}
+  );
   const [decidingTaskId, setDecidingTaskId] = useState<string | null>(null);
 
   // Agents form state
@@ -119,15 +185,86 @@ export function OfficeCommandCenterView({
 
   // Phase 4 Bridge Handoff state
   const [handoffSlug, setHandoffSlug] = useState("pickle");
-  const [handoffPrompt, setHandoffPrompt] = useState("");
+  const [handoffPrompt, setHandoffPrompt] = useState(() => String(savedDrafts.handoffPrompt ?? ""));
   const [handoffWebhookUrl, setHandoffWebhookUrl] = useState("");
   const [creatingHandoff, setCreatingHandoff] = useState(false);
   const [handoffResults, setHandoffResults] = useState<Record<string, string>>({});
   const [completingHandoffId, setCompletingHandoffId] = useState<string | null>(null);
 
-  const loadAll = useCallback(async () => {
+  // Universal Work-Order Queue state
+  const [workOrders, setWorkOrders] = useState<WorkOrder[]>([]);
+  const [queueStatusInfo, setQueueStatusInfo] = useState<QueueStatusInfo | null>(null);
+  const [qoTitle, setQoTitle] = useState(() => String(savedDrafts.qoTitle ?? ""));
+  const [qoPrompt, setQoPrompt] = useState(() => String(savedDrafts.qoPrompt ?? ""));
+  const [qoRoleTag, setQoRoleTag] = useState("general");
+  const [qoCostTier, setQoCostTier] = useState<CostTier>("oauth_free");
+  const [qoPriority, setQoPriority] = useState(5);
+  const [qoDependsOn, setQoDependsOn] = useState("");
+  const [qoCriteria, setQoCriteria] = useState(() => String(savedDrafts.qoCriteria ?? ""));
+  const [qoRequireApproval, setQoRequireApproval] = useState(false);
+  const [qoFilter, setQoFilter] = useState<"all" | WorkOrderStatus>("all");
+  const [creatingOrder, setCreatingOrder] = useState(false);
+  const [orderDetails, setOrderDetails] = useState<WorkOrderDetails | null>(null);
+  const [loadingOrderDetails, setLoadingOrderDetails] = useState(false);
+  const [requeuingOrderId, setRequeuingOrderId] = useState<string | null>(null);
+
+  // Phase 3: Workflow templates, Artifact versions, Agent quota editor
+  const [workflowTemplates, setWorkflowTemplates] = useState<WorkflowTemplate[]>([]);
+  const [selectedTemplateId, setSelectedTemplateId] = useState("research_write_review");
+  const [templateTopic, setTemplateTopic] = useState("");
+  const [launchingTemplate, setLaunchingTemplate] = useState(false);
+  const [artifactVersions, setArtifactVersions] = useState<OfficeArtifactVersion[] | null>(null);
+  const [loadingVersions, setLoadingVersions] = useState(false);
+  const [quotaModal, setQuotaModal] = useState<{
+    agentId: string;
+    agentName: string;
+    maxConcurrency: number;
+    dailyTokenLimit: number;
+    runTokenLimit: number;
+    dailyCostLimitUsd: number;
+  } | null>(null);
+  const [savingQuota, setSavingQuota] = useState(false);
+
+  const loadSeqRef = useRef(0);
+  const debounceTimerRef = useRef<number | null>(null);
+
+  // Persist active sub-tab in URL query (?tab=office&sub=...)
+  useEffect(() => {
     try {
-      const [ag, ed, tk, ar, ap, ho, a2a, gr] = await Promise.all([
+      const url = new URL(window.location.href);
+      if (url.searchParams.get("sub") !== subTab) {
+        url.searchParams.set("sub", subTab);
+        window.history.replaceState({}, "", url.pathname + url.search);
+      }
+    } catch {
+      // ignore
+    }
+  }, [subTab]);
+
+  // Auto-save form drafts to sessionStorage so tab switches/refreshes never lose work
+  useEffect(() => {
+    try {
+      window.sessionStorage.setItem(
+        OFFICE_DRAFTS_KEY,
+        JSON.stringify({
+          taskTitle,
+          taskPrompt,
+          qoTitle,
+          qoPrompt,
+          qoCriteria,
+          handoffPrompt,
+          commentsByTask,
+        })
+      );
+    } catch {
+      // ignore
+    }
+  }, [taskTitle, taskPrompt, qoTitle, qoPrompt, qoCriteria, handoffPrompt, commentsByTask]);
+
+  const loadAll = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+    try {
+      const [ag, ed, tk, ar, ap, ho, a2a, gr, qo, qs, tpls] = await Promise.all([
         officeApi.getAgents(),
         officeApi.getEdges(),
         officeApi.getTasks(),
@@ -136,27 +273,52 @@ export function OfficeCommandCenterView({
         bridgeApi.listHandoffs().catch(() => []),
         officeApi.getA2AStatus().catch(() => null),
         officeApi.getGuardrailsStatus().catch(() => null),
+        queueApi.listOrders().catch(() => []),
+        queueApi.getStatus().catch(() => null),
+        queueApi.listTemplates().catch(() => []),
       ]);
+      if (seq !== loadSeqRef.current) return;
       setAgents(ag);
       setEdges(ed);
       setTasks(tk);
       setArtifacts(ar);
       setApprovals(ap);
       setHandoffs(ho);
+      setWorkOrders(qo);
+      setWorkflowTemplates(tpls);
+      const activeHoCount = ho.filter((h) => h.status === "pending" || h.status === "sent" || h.status === "timeout").length;
+      onPendingCountChange?.(ap.length + activeHoCount);
+      if (qs) setQueueStatusInfo(qs);
       if (a2a) setA2aStatus(a2a);
       if (gr) setGuardrailsStatus(gr);
       setSelectedTaskId((prev) => prev ?? (tk[0]?.id ?? null));
       setSelectedArtifactId((prev) => prev ?? (ar[0]?.id ?? null));
       setTaskAgentId((prev) => prev || (ag.find((a) => a.enabled)?.id ?? ""));
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       onNotify("오피스 데이터 로드 실패", err instanceof Error ? err.message : String(err), "error");
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) setLoading(false);
     }
   }, [onNotify]);
 
+  // Initial immediate load + 250ms debounced SSE refresh to prevent burst request races
   useEffect(() => {
-    void loadAll();
+    if (refreshSignal === 0) {
+      void loadAll();
+      return;
+    }
+    if (debounceTimerRef.current) {
+      window.clearTimeout(debounceTimerRef.current);
+    }
+    debounceTimerRef.current = window.setTimeout(() => {
+      void loadAll();
+    }, 250);
+    return () => {
+      if (debounceTimerRef.current) {
+        window.clearTimeout(debounceTimerRef.current);
+      }
+    };
   }, [loadAll, refreshSignal]);
 
   useEffect(() => {
@@ -205,6 +367,14 @@ export function OfficeCommandCenterView({
   };
 
   const handleRemoveAgent = async (id: string) => {
+    const target = agentById.get(id);
+    const ok = await confirmAction({
+      title: "에이전트 제거",
+      message: `"${target?.name ?? id}" 에이전트를 오피스 배치에서 제거할까요?`,
+      confirmLabel: "제거",
+      danger: true,
+    });
+    if (!ok) return;
     try {
       await officeApi.deleteAgent(id);
       if (selectedAgentId === id) setSelectedAgentId(null);
@@ -245,6 +415,13 @@ export function OfficeCommandCenterView({
   };
 
   const handleRemoveEdge = async (edgeId: string) => {
+    const ok = await confirmAction({
+      title: "연결선 해제",
+      message: "선택한 에이전트 간 핸드오프 연결을 해제할까요?",
+      confirmLabel: "해제",
+      danger: true,
+    });
+    if (!ok) return;
     try {
       await officeApi.deleteEdge(edgeId);
       await loadAll();
@@ -348,9 +525,13 @@ export function OfficeCommandCenterView({
   const handleToggleKillSwitch = async () => {
     const currentlyOn = Boolean(guardrailsStatus?.kill_switch_on);
     if (!currentlyOn) {
-      const ok = window.confirm(
-        "긴급 정지(Kill Switch)를 활성화할까요? 현재 실행 중인 모든 오피스 작업이 즉시 중단됩니다."
-      );
+      const ok = await confirmAction({
+        title: "긴급 정지 (Kill Switch)",
+        message: "긴급 정지를 활성화할까요? 현재 실행 중인 모든 오피스 작업이 즉시 중단됩니다.",
+        confirmLabel: "긴급 정지 실행",
+        danger: true,
+        allowAutoConfirm: false,
+      });
       if (!ok) return;
     }
     setTogglingKillSwitch(true);
@@ -467,6 +648,259 @@ export function OfficeCommandCenterView({
     }
   };
 
+  const handleCreateWorkOrder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!qoTitle.trim() || !qoPrompt.trim()) return;
+    setCreatingOrder(true);
+    try {
+      const order = await queueApi.createOrder({
+        title: qoTitle.trim(),
+        prompt: qoPrompt.trim(),
+        role_tag: qoRoleTag,
+        cost_tier: qoCostTier,
+        priority: qoPriority,
+        depends_on: qoDependsOn ? [qoDependsOn] : [],
+        acceptance_criteria: qoCriteria.trim(),
+        require_approval: qoRequireApproval,
+      });
+      setQoTitle("");
+      setQoPrompt("");
+      setQoDependsOn("");
+      setQoCriteria("");
+      onNotify(
+        "공용 큐 작업지시서 등록됨",
+        `${order.id} · ${order.status === "blocked" ? "선행 작업 완료 대기(DAG)" : "에이전트 Claim 대기 중"}`
+      );
+      await loadAll();
+    } catch (err) {
+      onNotify("작업지시서 등록 실패", err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setCreatingOrder(false);
+    }
+  };
+
+  const handleCancelWorkOrder = async (orderId: string) => {
+    const ok = await confirmAction({
+      title: "작업지시서 취소",
+      message: `공용 큐 작업지시서(${orderId})를 취소할까요?`,
+      confirmLabel: "취소",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await queueApi.cancelOrder(orderId);
+      onNotify("작업지시서 취소됨", orderId);
+      await loadAll();
+    } catch (err) {
+      onNotify("취소 실패", err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const handleDeleteWorkOrder = async (orderId: string) => {
+    const ok = await confirmAction({
+      title: "작업지시서 삭제",
+      message: `공용 큐 작업지시서(${orderId})와 이력을 영구 삭제할까요?`,
+      confirmLabel: "삭제",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await queueApi.deleteOrder(orderId);
+      onNotify("작업지시서 삭제됨", orderId);
+      await loadAll();
+    } catch (err) {
+      onNotify("삭제 실패", err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const handleDeleteTask = async (taskId: string, title: string) => {
+    const ok = await confirmAction({
+      title: "작업 삭제",
+      message: `"${title}" 작업과 이벤트 이력을 삭제할까요?`,
+      confirmLabel: "삭제",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await officeApi.deleteTask(taskId);
+      if (selectedTaskId === taskId) setSelectedTaskId(null);
+      await loadAll();
+      onNotify("작업 삭제됨", title);
+    } catch (err) {
+      onNotify("작업 삭제 실패", err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const handleDeleteArtifact = async (artifactId: string, title: string) => {
+    const ok = await confirmAction({
+      title: "산출물 삭제",
+      message: `"${title}" 산출물을 삭제할까요?`,
+      confirmLabel: "삭제",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await officeApi.deleteArtifact(artifactId);
+      setSelectedArtifactId(null);
+      await loadAll();
+      onNotify("산출물 삭제됨", title);
+    } catch (err) {
+      onNotify("산출물 삭제 실패", err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const handleOpenOrderDetails = async (orderId: string) => {
+    setLoadingOrderDetails(true);
+    try {
+      const details = await queueApi.getOrderDetails(orderId);
+      setOrderDetails(details);
+    } catch (err) {
+      onNotify("상세 조회 실패", err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setLoadingOrderDetails(false);
+    }
+  };
+
+  const handleRequeueWorkOrder = async (orderId: string) => {
+    setRequeuingOrderId(orderId);
+    try {
+      await queueApi.requeueOrder(orderId);
+      onNotify("재큐잉 완료", `${orderId} 작업이 대기(pending) 상태로 복원되었습니다.`);
+      await loadAll();
+      if (orderDetails?.order.id === orderId) {
+        const refreshed = await queueApi.getOrderDetails(orderId);
+        setOrderDetails(refreshed);
+      }
+    } catch (err) {
+      onNotify("재큐잉 실패", err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setRequeuingOrderId(null);
+    }
+  };
+
+  const handleDownloadMarkdown = (filename: string, content: string) => {
+    const blob = new Blob([content], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename.endsWith(".md") ? filename : `${filename}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleCancelTask = async (taskId: string, title: string) => {
+    const ok = await confirmAction({
+      title: "작업 중단",
+      message: `"${title}" 실행을 중단(일시정지)할까요?`,
+      confirmLabel: "중단",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await officeApi.cancelTask(taskId);
+      onNotify("작업 중단됨", title);
+      await loadAll();
+    } catch (err) {
+      onNotify("작업 중단 실패", err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const handleRetryTask = async (taskId: string, title: string) => {
+    try {
+      await officeApi.retryTask(taskId);
+      onNotify("작업 재실행 시작", title);
+      await loadAll();
+    } catch (err) {
+      onNotify("재실행 실패", err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const handleLaunchTemplate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!templateTopic.trim() || !selectedTemplateId || launchingTemplate) return;
+    setLaunchingTemplate(true);
+    try {
+      const res = await queueApi.launchTemplate({
+        template_id: selectedTemplateId,
+        topic: templateTopic.trim(),
+      });
+      setTemplateTopic("");
+      onNotify("DAG 워크플로우 발행됨", `${res.orders.length}단계 작업지시서가 공용 큐에 연결되었습니다.`);
+      await loadAll();
+    } catch (err) {
+      onNotify("템플릿 발행 실패", err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setLaunchingTemplate(false);
+    }
+  };
+
+  const handleOpenArtifactVersions = async (artifactId: string) => {
+    setLoadingVersions(true);
+    try {
+      const vers = await officeApi.getArtifactVersions(artifactId);
+      setArtifactVersions(vers);
+    } catch (err) {
+      onNotify("버전 조회 실패", err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setLoadingVersions(false);
+    }
+  };
+
+  const handleRestoreVersion = async (artifactId: string, versionId: number, versionNo: number) => {
+    const ok = await confirmAction({
+      title: "이전 버전 복원",
+      message: `v${versionNo} 내용으로 현재 산출물을 복원할까요?`,
+      confirmLabel: "복원",
+    });
+    if (!ok) return;
+    try {
+      await officeApi.restoreArtifactVersion(artifactId, versionId);
+      onNotify("버전 복원 완료", `v${versionNo} 내용으로 복원했습니다.`);
+      setArtifactVersions(null);
+      await loadAll();
+    } catch (err) {
+      onNotify("버전 복원 실패", err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const handleSaveQuota = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!quotaModal || savingQuota) return;
+    setSavingQuota(true);
+    try {
+      await officeApi.updateAgentQuota(quotaModal.agentId, {
+        max_concurrency: quotaModal.maxConcurrency,
+        daily_token_limit: quotaModal.dailyTokenLimit,
+        run_token_limit: quotaModal.runTokenLimit,
+        daily_cost_limit_usd: quotaModal.dailyCostLimitUsd,
+      });
+      onNotify("한도 설정 저장됨", `${quotaModal.agentName} 쿼터가 영구 반영되었습니다.`);
+      setQuotaModal(null);
+      await loadAll();
+    } catch (err) {
+      onNotify("한도 저장 실패", err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setSavingQuota(false);
+    }
+  };
+
+  const handleCancelHandoff = async (handoffId: string, name: string) => {
+    const ok = await confirmAction({
+      title: "외부 핸드오프 취소",
+      message: `"${name}" 핸드오프(${handoffId})와 연결된 공용 큐 작업을 취소할까요?`,
+      confirmLabel: "취소",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await bridgeApi.cancelHandoff(handoffId);
+      await loadAll();
+      onNotify("핸드오프 취소됨", handoffId);
+    } catch (err) {
+      onNotify("핸드오프 취소 실패", err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
   return (
     <div className="space-y-4">
       {/* Header + 5 MVP Sub-tabs + 2 Future Placeholders */}
@@ -485,6 +919,12 @@ export function OfficeCommandCenterView({
             [
               { id: "office", label: "오피스", icon: LayoutGrid },
               { id: "tasks", label: "작업 큐", icon: ListTodo, count: tasks.filter((t) => t.state === "working").length },
+              {
+                id: "queue",
+                label: "공용 큐",
+                icon: Inbox,
+                count: workOrders.filter((o) => o.status === "pending" || o.status === "working" || o.status === "blocked").length,
+              },
               { id: "approvals", label: "결재·핸드오프", icon: ClipboardCheck, count: approvals.length + activeHandoffs.length, warn: true },
               { id: "agents", label: "에이전트", icon: Bot, count: agents.length },
               { id: "artifacts", label: "산출물", icon: FileText, count: artifacts.length },
@@ -523,24 +963,6 @@ export function OfficeCommandCenterView({
               </button>
             );
           })}
-
-          {/* Future placeholders (disabled per MVP blueprint) */}
-          <span
-            title="향후 확장 예정: 토큰·지연시간·성공률"
-            className="inline-flex cursor-not-allowed items-center gap-1 rounded-xl border border-dashed border-slate-200 px-2.5 py-1.5 text-xs text-slate-400"
-          >
-            <Activity className="h-3.5 w-3.5" />
-            로그·지표
-            <span className="rounded bg-slate-100 px-1 text-[10px]">준비 중</span>
-          </span>
-          <span
-            title="향후 확장 예정: 가드레일·ADK 정책"
-            className="inline-flex cursor-not-allowed items-center gap-1 rounded-xl border border-dashed border-slate-200 px-2.5 py-1.5 text-xs text-slate-400"
-          >
-            <Settings2 className="h-3.5 w-3.5" />
-            설정
-            <span className="rounded bg-slate-100 px-1 text-[10px]">준비 중</span>
-          </span>
 
           <button
             type="button"
@@ -603,7 +1025,7 @@ export function OfficeCommandCenterView({
             }}
             onCopyBridgePrompt={(agent) => void handleCopyBridgeNodePrompt(agent)}
             onOpenBridgeResult={(agent) => {
-              if (agent.preset_key) setHandoffSlug(agent.preset_key);
+              if (agent.preset_key) setHandoffSlug(normalizeBridgeSlug(agent.preset_key));
               setSubTab("approvals");
             }}
           />
@@ -711,40 +1133,48 @@ export function OfficeCommandCenterView({
                 HITL 결재 거치기 (input-required)
               </label>
             </div>
-            <div className="flex gap-2">
+            <div className="flex flex-col gap-2 sm:flex-row">
               <textarea
                 rows={2}
                 value={taskPrompt}
                 onChange={(e) => setTaskPrompt(e.target.value)}
-                placeholder="자연어로 작업을 지시하세요 (예: 경쟁사 3곳 요금제를 비교해 /workspace/pricing.md 초안을 작성해 줘)"
-                className="flex-1 rounded-xl border border-slate-200 px-3 py-2 text-xs text-slate-900 focus:border-[#2563EB] focus:outline-none"
+                onKeyDown={(e) => {
+                  if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && taskPrompt.trim() && !submittingTask) {
+                    e.preventDefault();
+                    void handleCreateTask(e as unknown as React.FormEvent);
+                  }
+                }}
+                placeholder="자연어로 작업을 지시하세요 (Ctrl+Enter 제출)"
+                className="flex-1 rounded-xl border border-slate-200 px-3 py-2 text-[16px] text-slate-900 focus:border-[#2563EB] focus:outline-none md:text-xs"
               />
-              <button
-                type="submit"
-                disabled={submittingTask || !taskPrompt.trim()}
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
-              >
-                <Play className="h-3.5 w-3.5" />
-                {submittingTask ? "접수 중..." : "단일 작업 제출"}
-              </button>
-              <button
-                type="button"
-                disabled={runningPipeline || !taskPrompt.trim()}
-                onClick={() =>
-                  void handleRunA2APipeline(
-                    (a2aStatus?.direct_peers?.length ?? 0) > 0
-                      ? "peer"
-                      : a2aStatus?.collector.online && a2aStatus?.writer.online
-                      ? "a2a"
-                      : "auto"
-                  )
-                }
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[#0D9488] px-3.5 py-2 text-xs font-semibold text-white hover:bg-teal-700 disabled:opacity-50"
-                title="OAuth Peer(agy-2→agy-3) 또는 A2A 2단계 수집→작성 파이프라인 실행 (API 키 불필요)"
-              >
-                <Play className="h-3.5 w-3.5" />
-                {runningPipeline ? "실행 중..." : "수집→작성 파이프라인"}
-              </button>
+              <div className="flex flex-wrap gap-2 sm:flex-nowrap">
+                <button
+                  type="submit"
+                  disabled={submittingTask || !taskPrompt.trim()}
+                  className="inline-flex flex-1 shrink-0 items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 sm:flex-none"
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  {submittingTask ? "접수 중..." : "단일 작업 제출"}
+                </button>
+                <button
+                  type="button"
+                  disabled={runningPipeline || !taskPrompt.trim()}
+                  onClick={() =>
+                    void handleRunA2APipeline(
+                      (a2aStatus?.direct_peers?.length ?? 0) > 0
+                        ? "peer"
+                        : a2aStatus?.collector.online && a2aStatus?.writer.online
+                        ? "a2a"
+                        : "auto"
+                    )
+                  }
+                  className="inline-flex flex-1 shrink-0 items-center justify-center gap-1.5 rounded-xl bg-[#0D9488] px-3.5 py-2 text-xs font-semibold text-white hover:bg-teal-700 disabled:opacity-50 sm:flex-none"
+                  title="OAuth Peer(agy-2→agy-3) 또는 A2A 2단계 수집→작성 파이프라인 실행 (API 키 불필요)"
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  {runningPipeline ? "실행 중..." : "수집→작성 파이프라인"}
+                </button>
+              </div>
             </div>
             {a2aStatus && (
               <div className="flex flex-wrap items-center gap-2 border-t border-slate-100 pt-2 text-[11px] text-slate-600">
@@ -848,17 +1278,36 @@ export function OfficeCommandCenterView({
                           <h3 className="mt-1.5 text-sm font-semibold text-slate-900">{t.title}</h3>
                           <p className="mt-0.5 line-clamp-2 text-xs text-slate-600">{t.prompt}</p>
                         </div>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void officeApi.deleteTask(t.id).then(() => loadAll());
-                          }}
-                          title="작업 삭제"
-                          className="rounded-lg p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
+                        <div className="flex shrink-0 items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                          {(t.state === "working" || t.state === "submitted") && (
+                            <button
+                              type="button"
+                              onClick={() => void handleCancelTask(t.id, t.title)}
+                              title="작업 중단"
+                              className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] font-medium text-amber-700 hover:bg-amber-100"
+                            >
+                              <Square className="h-3 w-3" /> 중단
+                            </button>
+                          )}
+                          {(t.state === "failed" || t.state === "paused" || t.state === "completed") && (
+                            <button
+                              type="button"
+                              onClick={() => void handleRetryTask(t.id, t.title)}
+                              title="작업 재실행"
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50"
+                            >
+                              <RotateCcw className="h-3 w-3" /> 재실행
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteTask(t.id, t.title)}
+                            title="작업 삭제"
+                            className="rounded-lg p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
                       </div>
 
                       <div className="mt-3 flex items-center gap-2">
@@ -896,29 +1345,45 @@ export function OfficeCommandCenterView({
               )}
             </div>
 
-            {/* Event timeline */}
-            <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                이벤트 타임라인 {selectedTaskId ? `(${selectedTaskId})` : ""}
-              </h3>
-              {taskEvents.length === 0 ? (
-                <p className="mt-4 text-xs text-slate-400">작업을 선택하면 상태 전이 이력이 표시됩니다.</p>
-              ) : (
-                <ol className="mt-3 space-y-3 border-l border-slate-200 pl-3">
-                  {taskEvents.map((ev) => (
-                    <li key={ev.id} className="relative text-xs">
-                      <span className="absolute -left-[17px] top-1 h-2 w-2 rounded-full bg-[#2563EB]" />
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono text-[11px] font-semibold text-slate-700">{ev.state}</span>
-                        <span className="font-mono text-[10px] text-slate-400">
-                          {ev.created_at.slice(11, 19)}
-                        </span>
-                      </div>
-                      <p className="mt-0.5 text-slate-600">{ev.message}</p>
-                    </li>
-                  ))}
-                </ol>
-              )}
+            {/* Event timeline & draft preview */}
+            <div className="space-y-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+              {(() => {
+                const selTask = tasks.find((tk) => tk.id === selectedTaskId);
+                if (!selTask?.draft_output) return null;
+                return (
+                  <div className="border-b border-slate-100 pb-3">
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                      최근 초안 / 출력 미리보기
+                    </h3>
+                    <div className="mt-2 max-h-48 overflow-auto rounded-xl border border-slate-100 bg-slate-50/70 p-2.5 text-xs text-slate-800">
+                      <RichBody body={selTask.draft_output} format="markdown" />
+                    </div>
+                  </div>
+                );
+              })()}
+              <div>
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                  이벤트 타임라인 {selectedTaskId ? `(${selectedTaskId})` : ""}
+                </h3>
+                {taskEvents.length === 0 ? (
+                  <p className="mt-4 text-xs text-slate-400">작업을 선택하면 상태 전이 이력이 표시됩니다.</p>
+                ) : (
+                  <ol className="mt-3 space-y-3 border-l border-slate-200 pl-3">
+                    {taskEvents.map((ev) => (
+                      <li key={ev.id} className="relative text-xs">
+                        <span className="absolute -left-[17px] top-1 h-2 w-2 rounded-full bg-[#2563EB]" />
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono text-[11px] font-semibold text-slate-700">{ev.state}</span>
+                          <span className="font-mono text-[10px] text-slate-400">
+                            {ev.created_at.slice(11, 19)}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 text-slate-600">{ev.message}</p>
+                      </li>
+                    ))}
+                  </ol>
+                )}
+              </div>
             </div>
           </div>
         </div>
@@ -1027,7 +1492,7 @@ export function OfficeCommandCenterView({
                         </button>
                         <button
                           type="button"
-                          onClick={() => void bridgeApi.cancelHandoff(h.id).then(() => loadAll())}
+                          onClick={() => void handleCancelHandoff(h.id, h.display_name)}
                           className="rounded-xl border border-slate-200 px-2.5 py-1.5 text-xs text-slate-500 hover:bg-rose-50 hover:text-rose-600"
                         >
                           취소
@@ -1321,18 +1786,37 @@ export function OfficeCommandCenterView({
                 })()}
                 <div className="flex items-center justify-between border-t border-slate-100 pt-2">
                   <span className="text-[11px] text-slate-500">상태: {a.status}</span>
-                  <button
-                    type="button"
-                    onClick={() => void handleToggleAgent(a)}
-                    className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
-                      a.enabled
-                        ? "bg-teal-50 text-[#0D9488] hover:bg-teal-100"
-                        : "bg-slate-100 text-slate-500 hover:bg-slate-200"
-                    }`}
-                  >
-                    <SlidersHorizontal className="h-3 w-3" />
-                    {a.enabled ? "ON" : "OFF"}
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const u = usageByAgentId.get(a.id);
+                        setQuotaModal({
+                          agentId: a.id,
+                          agentName: a.name,
+                          maxConcurrency: u?.max_concurrency ?? 2,
+                          dailyTokenLimit: u?.daily_token_limit ?? 200000,
+                          runTokenLimit: 40000,
+                          dailyCostLimitUsd: u?.daily_cost_limit_usd ?? 5.0,
+                        });
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50"
+                    >
+                      한도 설정
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleAgent(a)}
+                      className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                        a.enabled
+                          ? "bg-teal-50 text-[#0D9488] hover:bg-teal-100"
+                          : "bg-slate-100 text-slate-500 hover:bg-slate-200"
+                      }`}
+                    >
+                      <SlidersHorizontal className="h-3 w-3" />
+                      {a.enabled ? "ON" : "OFF"}
+                    </button>
+                  </div>
                 </div>
               </div>
             ))}
@@ -1387,7 +1871,7 @@ export function OfficeCommandCenterView({
                       작업 {selectedArtifact.task_id} · {selectedArtifact.mime_type} · {selectedArtifact.created_at}
                     </p>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
                       onClick={() => void handleCopyArtifact(selectedArtifact.content)}
@@ -1397,12 +1881,28 @@ export function OfficeCommandCenterView({
                     </button>
                     <button
                       type="button"
-                      onClick={() =>
-                        void officeApi.deleteArtifact(selectedArtifact.id).then(() => {
-                          setSelectedArtifactId(null);
-                          return loadAll();
-                        })
-                      }
+                      onClick={() => void handleOpenArtifactVersions(selectedArtifact.id)}
+                      className="inline-flex items-center gap-1 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      <History className="h-3.5 w-3.5" /> 버전
+                    </button>
+                    <a
+                      href={officeApi.artifactDownloadUrl(selectedArtifact.id, "md")}
+                      download
+                      className="inline-flex items-center gap-1 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      <Download className="h-3.5 w-3.5" /> .md
+                    </a>
+                    <a
+                      href={officeApi.artifactDownloadUrl(selectedArtifact.id, "html")}
+                      download
+                      className="inline-flex items-center gap-1 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      <Download className="h-3.5 w-3.5" /> .html
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteArtifact(selectedArtifact.id, selectedArtifact.title)}
                       className="inline-flex items-center gap-1 rounded-xl border border-rose-200 px-3 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50"
                     >
                       <Trash2 className="h-3.5 w-3.5" /> 삭제
@@ -1417,6 +1917,572 @@ export function OfficeCommandCenterView({
           </div>
         </div>
       )}
+
+      {/* SUB-TAB: 공용 큐 (Universal Work-Order Queue) */}
+      {subTab === "queue" && (
+        <div className="space-y-4">
+          {/* Quick Multi-Step DAG Workflow Template Bar (FEAT-03) */}
+          {workflowTemplates.length > 0 && (
+            <form
+              onSubmit={handleLaunchTemplate}
+              className="flex flex-col gap-2 rounded-2xl border border-blue-200/80 bg-blue-50/40 p-3.5 shadow-sm md:flex-row md:items-center"
+            >
+              <div className="flex items-center gap-1.5 text-xs font-bold text-blue-900 shrink-0">
+                <Sparkles className="h-4 w-4 text-[#2563EB]" />
+                원클릭 DAG 템플릿
+              </div>
+              <select
+                value={selectedTemplateId}
+                onChange={(e) => setSelectedTemplateId(e.target.value)}
+                className="rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs text-slate-800 outline-none focus:border-[#2563EB]"
+              >
+                {workflowTemplates.map((tpl) => (
+                  <option key={tpl.id} value={tpl.id}>
+                    {tpl.name}
+                  </option>
+                ))}
+              </select>
+              <input
+                type="text"
+                value={templateTopic}
+                onChange={(e) => setTemplateTopic(e.target.value)}
+                placeholder="주제 입력 (예: 2026 국내 AI 에이전트 시장 분석)"
+                className="flex-1 rounded-xl border border-slate-200 bg-white px-3 py-2 text-[16px] text-slate-900 outline-none focus:border-[#2563EB] md:text-xs"
+              />
+              <button
+                type="submit"
+                disabled={launchingTemplate || !templateTopic.trim()}
+                className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-[#2563EB] px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+              >
+                <Play className="h-3.5 w-3.5" />
+                {launchingTemplate ? "발행 중..." : "DAG 일괄 발행"}
+              </button>
+            </form>
+          )}
+
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+          {/* Create Work Order Form */}
+          <form
+            onSubmit={handleCreateWorkOrder}
+            className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm"
+          >
+            <div>
+              <h2 className="text-sm font-bold text-slate-900">표준 작업지시서 등록</h2>
+              <p className="mt-0.5 text-[11px] text-slate-500">
+                모든 에이전트(agy-1/2/3·외부 봇·웹훅)가 <code className="rounded bg-slate-100 px-1">POST /api/queue/claim</code> 또는{" "}
+                <code className="rounded bg-slate-100 px-1">/workspace/_queue/</code>로 동일하게 가져가 처리합니다.
+              </p>
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-[11px] font-medium text-slate-600">작업 제목</label>
+              <input
+                type="text"
+                required
+                value={qoTitle}
+                onChange={(e) => setQoTitle(e.target.value)}
+                placeholder="예: 경쟁사 가격표 조사 및 요약"
+                className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs outline-none focus:border-[#2563EB]"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium text-slate-600">역할 태그</label>
+                <select
+                  value={qoRoleTag}
+                  onChange={(e) => setQoRoleTag(e.target.value)}
+                  className="w-full rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs outline-none focus:border-[#2563EB]"
+                >
+                  <option value="general">general (공통)</option>
+                  <option value="research">research (리서치)</option>
+                  <option value="writer">writer (작성)</option>
+                  <option value="code">code (개발)</option>
+                  <option value="ops">ops (운영)</option>
+                </select>
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium text-slate-600">비용 티어</label>
+                <select
+                  value={qoCostTier}
+                  onChange={(e) => setQoCostTier(e.target.value as CostTier)}
+                  className="w-full rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs outline-none focus:border-[#2563EB]"
+                >
+                  <option value="oauth_free">OAuth 무료 (1순위)</option>
+                  <option value="standard">Standard</option>
+                  <option value="premium">Premium</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium text-slate-600">우선순위 (1~10)</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={10}
+                  value={qoPriority}
+                  onChange={(e) => setQoPriority(Number(e.target.value) || 5)}
+                  className="w-full rounded-xl border border-slate-200 px-2.5 py-1.5 text-xs outline-none focus:border-[#2563EB]"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium text-slate-600">선행 작업 (DAG)</label>
+                <select
+                  value={qoDependsOn}
+                  onChange={(e) => setQoDependsOn(e.target.value)}
+                  className="w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-[#2563EB]"
+                >
+                  <option value="">없음 (즉시 실행)</option>
+                  {workOrders
+                    .filter((o) => o.status !== "cancelled" && o.status !== "dead")
+                    .map((o) => (
+                      <option key={o.id} value={o.id}>
+                        {o.id} · {o.title.slice(0, 18)}
+                      </option>
+                    ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-[11px] font-medium text-slate-600">지시 프롬프트</label>
+              <textarea
+                rows={4}
+                required
+                value={qoPrompt}
+                onChange={(e) => setQoPrompt(e.target.value)}
+                onKeyDown={(e) => {
+                  if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && qoTitle.trim() && qoPrompt.trim() && !creatingOrder) {
+                    e.preventDefault();
+                    void handleCreateWorkOrder(e as unknown as React.FormEvent);
+                  }
+                }}
+                placeholder="에이전트가 수행할 구체적인 지시사항을 입력하세요. (Ctrl+Enter 등록)"
+                className="w-full rounded-xl border border-slate-200 px-3 py-2 text-[16px] outline-none focus:border-[#2563EB] md:text-xs"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-[11px] font-medium text-slate-600">
+                품질 게이트 필수 키워드 (줄바꿈 구분, 선택)
+              </label>
+              <textarea
+                rows={2}
+                value={qoCriteria}
+                onChange={(e) => setQoCriteria(e.target.value)}
+                placeholder={"예:\n요약\n결론"}
+                className="w-full rounded-xl border border-slate-200 px-3 py-1.5 text-xs outline-none focus:border-[#2563EB]"
+              />
+            </div>
+
+            <label className="flex items-center gap-2 text-xs text-slate-700">
+              <input
+                type="checkbox"
+                checked={qoRequireApproval}
+                onChange={(e) => setQoRequireApproval(e.target.checked)}
+                className="rounded border-slate-300"
+              />
+              완료 시 결재함 승인 필요
+            </label>
+
+            <button
+              type="submit"
+              disabled={creatingOrder}
+              className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:opacity-50"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              {creatingOrder ? "등록 중..." : "공용 큐에 작업지시서 등록"}
+            </button>
+          </form>
+
+          {/* Work Order List */}
+          <div className="space-y-3 lg:col-span-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-white px-3.5 py-2.5 shadow-sm">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(["all", "pending", "blocked", "working", "review_pending", "completed", "failed", "dead", "cancelled"] as const).map((st) => (
+                  <button
+                    key={st}
+                    type="button"
+                    onClick={() => setQoFilter(st)}
+                    className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                      qoFilter === st
+                        ? "bg-slate-900 text-white"
+                        : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                    }`}
+                  >
+                    {st === "all" ? `전체 (${workOrders.length})` : WORK_ORDER_STATUS_STYLE[st].label}
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center gap-2">
+                {queueStatusInfo && (
+                  <span
+                    className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                      queueStatusInfo.backend === "postgresql"
+                        ? "bg-emerald-50 text-emerald-700"
+                        : "bg-slate-100 text-slate-600"
+                    }`}
+                  >
+                    DB: {queueStatusInfo.backend === "postgresql" ? "PostgreSQL (7테이블)" : "SQLite queue.db (7테이블)"}
+                  </span>
+                )}
+                <span className="font-mono text-[10px] text-slate-400">
+                  파일 미러: /workspace/_queue/&#123;inbox,working,done,dead&#125;
+                </span>
+              </div>
+            </div>
+
+            {workOrders.filter((o) => qoFilter === "all" || o.status === qoFilter).length === 0 ? (
+              <div className="rounded-2xl border border-dashed border-slate-200 bg-white p-8 text-center text-xs text-slate-400">
+                등록된 공용 큐 작업지시서가 없습니다. 좌측에서 새 작업지시서를 등록해 보세요.
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {workOrders
+                  .filter((o) => qoFilter === "all" || o.status === qoFilter)
+                  .map((order) => {
+                    const st = WORK_ORDER_STATUS_STYLE[order.status] ?? WORK_ORDER_STATUS_STYLE.pending;
+                    const tier = COST_TIER_STYLE[order.cost_tier] ?? COST_TIER_STYLE.oauth_free;
+                    return (
+                      <div
+                        key={order.id}
+                        onClick={() => void handleOpenOrderDetails(order.id)}
+                        className="cursor-pointer rounded-2xl border border-slate-200 bg-white p-4 shadow-sm transition hover:border-slate-300 hover:shadow"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${st.badge}`}>
+                                {st.label}
+                              </span>
+                              <span className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${tier.badge}`}>
+                                {tier.label}
+                              </span>
+                              <span className="rounded-full bg-slate-100 px-2 py-0.5 font-mono text-[10px] text-slate-600">
+                                @{order.role_tag}
+                              </span>
+                              <span className="font-mono text-[10px] text-slate-400">
+                                {order.id} · P{order.priority}
+                              </span>
+                              {order.retry_count > 0 && (
+                                <span className="rounded-full bg-amber-50 px-2 py-0.5 font-mono text-[10px] text-amber-700">
+                                  재시도 {order.retry_count}/{order.max_retries}
+                                </span>
+                              )}
+                            </div>
+                            <h3 className="mt-1.5 text-sm font-bold text-slate-900">{order.title}</h3>
+                            <p className="mt-1 line-clamp-2 text-xs text-slate-600">{order.prompt}</p>
+                          </div>
+
+                          <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                            {(order.status === "dead" || order.status === "failed" || order.status === "cancelled") && (
+                              <button
+                                type="button"
+                                disabled={requeuingOrderId === order.id}
+                                onClick={() => void handleRequeueWorkOrder(order.id)}
+                                title="다시 대기열에 올리기"
+                                className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2 py-1 text-[11px] font-medium text-blue-700 hover:bg-blue-100 disabled:opacity-50"
+                              >
+                                <RotateCcw className="h-3 w-3" /> 재큐잉
+                              </button>
+                            )}
+                            {order.status !== "completed" && order.status !== "cancelled" && (
+                              <button
+                                type="button"
+                                onClick={() => void handleCancelWorkOrder(order.id)}
+                                title="취소"
+                                className="rounded-lg border border-slate-200 px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-50"
+                              >
+                                취소
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteWorkOrder(order.id)}
+                              title="삭제"
+                              className="rounded-lg border border-rose-200 p-1 text-rose-600 hover:bg-rose-50"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="mt-2.5 flex flex-wrap items-center gap-3 border-t border-slate-100 pt-2 text-[11px] text-slate-500">
+                          {order.claimed_by && (
+                            <span>
+                              담당: <strong className="text-slate-700">{order.claimed_by}</strong>
+                            </span>
+                          )}
+                          {order.depends_on.length > 0 && (
+                            <span>선행 DAG: {order.depends_on.join(", ")}</span>
+                          )}
+                          {order.acceptance_criteria && (
+                            <span>품질 기준: {order.acceptance_criteria}</span>
+                          )}
+                          {order.result_markdown && (
+                            <span className="text-emerald-700">결과: {order.result_markdown.slice(0, 100)}</span>
+                          )}
+                          {order.output_file_path && (
+                            <span className="font-mono text-[10px] text-slate-600">산출물: {order.output_file_path}</span>
+                          )}
+                          {order.last_error && (
+                            <span className="text-rose-600">사유: {order.last_error}</span>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+              </div>
+            )}
+          </div>
+          </div>
+        </div>
+      )}
+
+      {/* Agent Quota Editor Modal (FEAT-06) */}
+      <Modal
+        open={Boolean(quotaModal)}
+        title={quotaModal ? `${quotaModal.agentName} · 일일 한도 및 동시성 설정` : ""}
+        onClose={() => setQuotaModal(null)}
+        maxWidth="sm"
+        disableClose={savingQuota}
+      >
+        {quotaModal && (
+          <form onSubmit={handleSaveQuota} className="space-y-3">
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label className="text-xs font-medium text-slate-600">최대 동시 실행 수</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={10}
+                  value={quotaModal.maxConcurrency}
+                  onChange={(e) => setQuotaModal({ ...quotaModal, maxConcurrency: Number(e.target.value) || 1 })}
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-xs font-medium text-slate-600">일일 비용 한도 ($)</label>
+                <input
+                  type="number"
+                  step="0.1"
+                  min={0.1}
+                  value={quotaModal.dailyCostLimitUsd}
+                  onChange={(e) => setQuotaModal({ ...quotaModal, dailyCostLimitUsd: Number(e.target.value) || 1 })}
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs"
+                />
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label className="text-xs font-medium text-slate-600">일일 토큰 한도</label>
+                <input
+                  type="number"
+                  step={1000}
+                  min={1000}
+                  value={quotaModal.dailyTokenLimit}
+                  onChange={(e) => setQuotaModal({ ...quotaModal, dailyTokenLimit: Number(e.target.value) || 10000 })}
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-xs font-medium text-slate-600">회당 토큰 한도</label>
+                <input
+                  type="number"
+                  step={1000}
+                  min={500}
+                  value={quotaModal.runTokenLimit}
+                  onChange={(e) => setQuotaModal({ ...quotaModal, runTokenLimit: Number(e.target.value) || 5000 })}
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs"
+                />
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={savingQuota}
+                onClick={() => setQuotaModal(null)}
+                className="rounded-xl border border-slate-200 px-3.5 py-2 text-xs text-slate-700 hover:bg-slate-50"
+              >
+                취소
+              </button>
+              <button
+                type="submit"
+                disabled={savingQuota}
+                className="rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+              >
+                {savingQuota ? "저장 중..." : "한도 저장"}
+              </button>
+            </div>
+          </form>
+        )}
+      </Modal>
+
+      {/* Artifact Version History Modal (FEAT-05) */}
+      <Modal
+        open={Boolean(artifactVersions) || loadingVersions}
+        title="산출물 버전 히스토리"
+        onClose={() => setArtifactVersions(null)}
+        maxWidth="lg"
+      >
+        {loadingVersions && !artifactVersions ? (
+          <p className="py-6 text-center text-xs text-slate-500">버전 목록을 불러오는 중...</p>
+        ) : artifactVersions && artifactVersions.length > 0 ? (
+          <div className="space-y-3">
+            {artifactVersions.map((ver) => (
+              <div key={ver.id || ver.version_no} className="rounded-xl border border-slate-200 bg-slate-50/60 p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs">
+                    <span className="rounded-full bg-slate-900 px-2 py-0.5 font-mono text-[10px] font-semibold text-white">
+                      v{ver.version_no}
+                    </span>
+                    <span className="font-semibold text-slate-800">{ver.note || "스냅샷"}</span>
+                    <span className="font-mono text-[10px] text-slate-400">{ver.created_at}</span>
+                  </div>
+                  {ver.id > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => void handleRestoreVersion(ver.artifact_id, ver.id, ver.version_no)}
+                      className="rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-100"
+                    >
+                      이 버전으로 복원
+                    </button>
+                  )}
+                </div>
+                <pre className="mt-2 max-h-32 overflow-auto whitespace-pre-wrap rounded-lg border border-slate-200 bg-white p-2.5 font-mono text-[11px] text-slate-700">
+                  {ver.content.slice(0, 600)}
+                  {ver.content.length > 600 ? "\n..." : ""}
+                </pre>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p className="py-6 text-center text-xs text-slate-400">저장된 버전 기록이 없습니다.</p>
+        )}
+      </Modal>
+
+      {/* Work Order Detail Modal (FEAT-01) */}
+      <Modal
+        open={Boolean(orderDetails) || loadingOrderDetails}
+        title={orderDetails ? `${orderDetails.order.title} (${orderDetails.order.id})` : "작업지시서 상세 불러오는 중..."}
+        onClose={() => setOrderDetails(null)}
+        maxWidth="xl"
+      >
+        {loadingOrderDetails && !orderDetails ? (
+          <p className="py-8 text-center text-xs text-slate-500">상세 내역을 불러오는 중입니다...</p>
+        ) : orderDetails ? (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+              <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                <span className={`rounded-full px-2.5 py-0.5 font-semibold ${(WORK_ORDER_STATUS_STYLE[orderDetails.order.status] ?? WORK_ORDER_STATUS_STYLE.pending).badge}`}>
+                  {(WORK_ORDER_STATUS_STYLE[orderDetails.order.status] ?? WORK_ORDER_STATUS_STYLE.pending).label}
+                </span>
+                <span className="rounded-full bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-700">
+                  @{orderDetails.order.role_tag}
+                </span>
+                <span className="rounded-full bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-700">
+                  {orderDetails.order.cost_tier}
+                </span>
+                {orderDetails.order.claimed_by && (
+                  <span className="text-slate-600">담당: <b>{orderDetails.order.claimed_by}</b></span>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5">
+                {orderDetails.order.result_markdown && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyArtifact(orderDetails.order.result_markdown)}
+                      className="inline-flex items-center gap-1 rounded-xl border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      <Copy className="h-3.5 w-3.5" /> 결과 복사
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDownloadMarkdown(orderDetails.order.title || orderDetails.order.id, orderDetails.order.result_markdown)}
+                      className="inline-flex items-center gap-1 rounded-xl border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      <Download className="h-3.5 w-3.5" /> .md 저장
+                    </button>
+                  </>
+                )}
+                {(orderDetails.order.status === "dead" || orderDetails.order.status === "failed" || orderDetails.order.status === "cancelled") && (
+                  <button
+                    type="button"
+                    disabled={requeuingOrderId === orderDetails.order.id}
+                    onClick={() => void handleRequeueWorkOrder(orderDetails.order.id)}
+                    className="inline-flex items-center gap-1 rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" /> 재큐잉
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div>
+              <h4 className="mb-1 text-xs font-semibold uppercase tracking-wider text-slate-500">지시 사항</h4>
+              <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded-xl border border-slate-200 bg-slate-50 p-3 font-mono text-xs text-slate-800">
+                {orderDetails.order.prompt}
+              </pre>
+            </div>
+
+            {orderDetails.order.result_markdown && (
+              <div>
+                <h4 className="mb-1 text-xs font-semibold uppercase tracking-wider text-slate-500">최종 결과물</h4>
+                <div className="max-h-80 overflow-auto rounded-xl border border-slate-200 bg-white p-4">
+                  <RichBody body={orderDetails.order.result_markdown} format="markdown" />
+                </div>
+              </div>
+            )}
+
+            {orderDetails.order.last_error && (
+              <div className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700">
+                <b>오류 / 반려 사유:</b> {orderDetails.order.last_error}
+              </div>
+            )}
+
+            {orderDetails.attempts.length > 0 && (
+              <div>
+                <h4 className="mb-1.5 text-xs font-semibold uppercase tracking-wider text-slate-500">
+                  실행 시도 이력 ({orderDetails.attempts.length})
+                </h4>
+                <div className="space-y-1.5">
+                  {orderDetails.attempts.map((att) => (
+                    <div key={att.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs">
+                      <span className="font-mono font-semibold text-slate-800">
+                        #{att.attempt_no} · {att.agent_id} ({att.cost_tier})
+                      </span>
+                      <span className="text-slate-600">
+                        {att.status} {att.error_message ? `· ${att.error_message}` : ""}
+                      </span>
+                      <span className="font-mono text-[10px] text-slate-400">{att.started_at}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {orderDetails.events.length > 0 && (
+              <div>
+                <h4 className="mb-1.5 text-xs font-semibold uppercase tracking-wider text-slate-500">
+                  감사 이벤트 ({orderDetails.events.length})
+                </h4>
+                <div className="max-h-40 space-y-1 overflow-auto rounded-xl border border-slate-200 p-2.5 text-[11px]">
+                  {orderDetails.events.map((ev) => (
+                    <div key={ev.id} className="flex items-center justify-between gap-2 border-b border-slate-100 pb-1 last:border-0">
+                      <span className="font-mono font-semibold text-slate-700">{ev.event_type}</span>
+                      <span className="truncate text-slate-500">{ev.actor}</span>
+                      <span className="font-mono text-[10px] text-slate-400">{ev.created_at}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        ) : null}
+      </Modal>
     </div>
   );
 }

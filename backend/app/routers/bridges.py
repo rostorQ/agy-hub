@@ -21,6 +21,11 @@ from app.adapters.bridge_adapters import (
 from app.config import settings
 from app.db import get_db
 from app.events import broker
+from app.queue_sync import (
+    cancel_linked_work_order,
+    enqueue_external_work_order,
+    mark_linked_work_order_completed,
+)
 from app.routers.office import _add_task_event, _create_artifact
 from app.security import require_auth
 
@@ -159,6 +164,7 @@ async def _complete_handoff_and_create_report(
             "mime_type": artifact["mime_type"],
         },
     )
+    await mark_linked_work_order_completed("bridge_handoff", handoff_id, result_payload, actor=updated["agent_slug"])
     return updated, artifact
 
 
@@ -209,8 +215,18 @@ async def create_bridge_handoff(payload: HandoffCreateRequest) -> dict[str, Any]
             ttl_minutes=payload.ttl_minutes,
             display_name_override=payload.display_name,
         )
+        wo = await enqueue_external_work_order(
+            title=f"[{handoff['display_name']}] {payload.prompt.splitlines()[0][:60]}",
+            prompt=payload.prompt,
+            role_tag=slug,
+            source_type="bridge_handoff",
+            source_id=handoff["id"],
+            agent_name=handoff["display_name"],
+            cost_tier="standard",
+        )
         return {
             **handoff,
+            "work_order_id": wo["id"],
             "callback_token": raw_token,
             "callback_path": f"/api/bridges/callback/{raw_token}",
         }
@@ -222,7 +238,16 @@ async def create_bridge_handoff(payload: HandoffCreateRequest) -> dict[str, Any]
         ttl_minutes=payload.ttl_minutes,
         display_name_override=payload.display_name,
     )
-    return handoff
+    wo = await enqueue_external_work_order(
+        title=f"[{handoff['display_name']}] {payload.prompt.splitlines()[0][:60]}",
+        prompt=payload.prompt,
+        role_tag=slug,
+        source_type="bridge_handoff",
+        source_id=handoff["id"],
+        agent_name=handoff["display_name"],
+        cost_tier="oauth_free",
+    )
+    return {**handoff, "work_order_id": wo["id"]}
 
 
 @router.post("/handoffs/{handoff_id}/complete", dependencies=[Depends(require_auth)])
@@ -244,6 +269,7 @@ async def cancel_bridge_handoff(handoff_id: str) -> dict[str, Any]:
         await db.commit()
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="핸드오프를 찾을 수 없습니다.")
+    await cancel_linked_work_order("bridge_handoff", handoff_id, reason="핸드오프 수동 취소")
     await broker.publish("office.updated", {"handoff_cancelled": handoff_id})
     return {"ok": True, "id": handoff_id, "status": "cancelled"}
 

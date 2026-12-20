@@ -24,6 +24,7 @@ import {
   workspaceFilesApi,
 } from "../lib/workspaceFilesApi";
 import { confirmAction } from "../lib/confirm";
+import { Modal } from "./ui/Modal";
 
 interface WorkspaceFileBrowserProps {
   refreshSignal: number;
@@ -63,8 +64,16 @@ function formatEpoch(sec: number): string {
   return `${mo}.${dd} ${hh}:${mm}`;
 }
 
+const WS_PATH_STORAGE_KEY = "agy_hub_ws_browser_path";
+
 export function WorkspaceFileBrowser({ refreshSignal, onNotify }: WorkspaceFileBrowserProps) {
-  const [curPath, setCurPath] = useState("");
+  const [curPath, setCurPath] = useState(() => {
+    try {
+      return window.sessionStorage.getItem(WS_PATH_STORAGE_KEY) || "";
+    } catch {
+      return "";
+    }
+  });
   const [rootLabel, setRootLabel] = useState("/workspace");
   const [items, setItems] = useState<WorkspaceEntry[]>([]);
   const [loading, setLoading] = useState(true);
@@ -77,20 +86,39 @@ export function WorkspaceFileBrowser({ refreshSignal, onNotify }: WorkspaceFileB
   const [saving, setSaving] = useState(false);
   const [imagePreview, setImagePreview] = useState<{ name: string; url: string } | null>(null);
 
+  // Unified name prompt modal (replaces window.prompt for mkdir / new file / rename)
+  const [nameDialog, setNameDialog] = useState<{
+    mode: "mkdir" | "newfile" | "rename";
+    title: string;
+    placeholder: string;
+    value: string;
+    entry?: WorkspaceEntry;
+  } | null>(null);
+  const [submittingName, setSubmittingName] = useState(false);
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const loadSeqRef = useRef(0);
 
   const loadDir = useCallback(
     async (targetPath: string) => {
+      const seq = ++loadSeqRef.current;
       setLoading(true);
       try {
         const res = await workspaceFilesApi.list(targetPath);
+        if (seq !== loadSeqRef.current) return;
         setCurPath(res.path);
+        try {
+          window.sessionStorage.setItem(WS_PATH_STORAGE_KEY, res.path);
+        } catch {
+          // ignore
+        }
         setRootLabel(res.root);
         setItems(res.items);
       } catch (err) {
+        if (seq !== loadSeqRef.current) return;
         onNotify?.("폴더 로드 실패", err instanceof Error ? err.message : String(err), "error");
       } finally {
-        setLoading(false);
+        if (seq === loadSeqRef.current) setLoading(false);
       }
     },
     [onNotify]
@@ -160,43 +188,84 @@ export function WorkspaceFileBrowser({ refreshSignal, onNotify }: WorkspaceFileB
     }
   };
 
-  const handleMkdir = async () => {
-    const name = window.prompt("새 폴더 이름을 입력하세요:");
-    if (!name || !name.trim()) return;
-    try {
-      await workspaceFilesApi.mkdir(joinPath(name.trim()));
-      onNotify?.("폴더 생성됨", name.trim());
-      void loadDir(curPath);
-    } catch (err) {
-      onNotify?.("폴더 생성 실패", err instanceof Error ? err.message : String(err), "error");
+  const handleCloseEditor = async () => {
+    if (!editing) return;
+    if (editing.content !== editing.orig) {
+      const ok = await confirmAction({
+        title: "저장하지 않은 변경사항",
+        message: `"${editing.name}"의 수정 내용이 저장되지 않았습니다. 저장하지 않고 닫을까요?`,
+        confirmLabel: "저장 안 하고 닫기",
+        danger: true,
+        allowAutoConfirm: false,
+      });
+      if (!ok) return;
     }
+    setEditing(null);
   };
 
-  const handleNewFile = async () => {
-    const name = window.prompt("새 파일 이름을 입력하세요 (예: notes.md):");
-    if (!name || !name.trim()) return;
-    const filePath = joinPath(name.trim());
-    try {
-      await workspaceFilesApi.write(filePath, "");
-      await loadDir(curPath);
-      setEditing({ path: filePath, name: name.trim(), content: "", orig: "" });
-    } catch (err) {
-      onNotify?.("파일 생성 실패", err instanceof Error ? err.message : String(err), "error");
-    }
+  const handleMkdir = () => {
+    setNameDialog({
+      mode: "mkdir",
+      title: "새 폴더 만들기",
+      placeholder: "예: reports",
+      value: "",
+    });
   };
 
-  const handleRename = async (entry: WorkspaceEntry) => {
-    const nextName = window.prompt("새 이름을 입력하세요:", entry.name);
-    if (!nextName || !nextName.trim() || nextName.trim() === entry.name) return;
-    const parts = entry.path.split("/");
-    parts.pop();
-    const newPath = parts.length > 0 ? `${parts.join("/")}/${nextName.trim()}` : nextName.trim();
+  const handleNewFile = () => {
+    setNameDialog({
+      mode: "newfile",
+      title: "새 파일 만들기",
+      placeholder: "예: notes.md",
+      value: "",
+    });
+  };
+
+  const handleRename = (entry: WorkspaceEntry) => {
+    setNameDialog({
+      mode: "rename",
+      title: "이름 변경",
+      placeholder: "새 이름을 입력하세요",
+      value: entry.name,
+      entry,
+    });
+  };
+
+  const handleSubmitNameDialog = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!nameDialog || submittingName) return;
+    const trimmed = nameDialog.value.trim();
+    if (!trimmed) return;
+    setSubmittingName(true);
     try {
-      await workspaceFilesApi.rename(entry.path, newPath);
-      onNotify?.("이름 변경됨", `${entry.name} → ${nextName.trim()}`);
-      void loadDir(curPath);
+      if (nameDialog.mode === "mkdir") {
+        await workspaceFilesApi.mkdir(joinPath(trimmed));
+        onNotify?.("폴더 생성됨", trimmed);
+        setNameDialog(null);
+        void loadDir(curPath);
+      } else if (nameDialog.mode === "newfile") {
+        const filePath = joinPath(trimmed);
+        await workspaceFilesApi.write(filePath, "");
+        setNameDialog(null);
+        await loadDir(curPath);
+        setEditing({ path: filePath, name: trimmed, content: "", orig: "" });
+      } else if (nameDialog.mode === "rename" && nameDialog.entry) {
+        if (trimmed === nameDialog.entry.name) {
+          setNameDialog(null);
+          return;
+        }
+        const parts = nameDialog.entry.path.split("/");
+        parts.pop();
+        const newPath = parts.length > 0 ? `${parts.join("/")}/${trimmed}` : trimmed;
+        await workspaceFilesApi.rename(nameDialog.entry.path, newPath);
+        onNotify?.("이름 변경됨", `${nameDialog.entry.name} → ${trimmed}`);
+        setNameDialog(null);
+        void loadDir(curPath);
+      }
     } catch (err) {
-      onNotify?.("이름 변경 실패", err instanceof Error ? err.message : String(err), "error");
+      onNotify?.("작업 실패", err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setSubmittingName(false);
     }
   };
 
@@ -444,40 +513,78 @@ export function WorkspaceFileBrowser({ refreshSignal, onNotify }: WorkspaceFileB
         )}
       </div>
 
+      {/* Name Input Modal (mkdir / newfile / rename) */}
+      <Modal
+        open={Boolean(nameDialog)}
+        title={nameDialog?.title ?? ""}
+        onClose={() => setNameDialog(null)}
+        maxWidth="sm"
+        disableClose={submittingName}
+      >
+        <form onSubmit={handleSubmitNameDialog} className="space-y-4">
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-slate-600">
+              대상 경로: <span className="font-mono text-slate-800">{curPath ? `/${curPath}` : rootLabel}</span>
+            </label>
+            <input
+              type="text"
+              required
+              value={nameDialog?.value ?? ""}
+              onChange={(e) =>
+                setNameDialog((prev) => (prev ? { ...prev, value: e.target.value } : null))
+              }
+              placeholder={nameDialog?.placeholder ?? ""}
+              className="w-full rounded-xl border border-slate-200 px-3 py-2 text-[16px] outline-none focus:border-[#2563EB] md:text-sm"
+            />
+          </div>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              disabled={submittingName}
+              onClick={() => setNameDialog(null)}
+              className="rounded-xl border border-slate-200 px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              취소
+            </button>
+            <button
+              type="submit"
+              disabled={submittingName || !(nameDialog?.value ?? "").trim()}
+              className="rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+            >
+              {submittingName ? "처리 중..." : "확인"}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
       {/* Inline Text/Code Editor Modal */}
-      {editing && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs">
-          <div className="flex h-[80vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xl">
-            <div className="flex items-center justify-between gap-2 border-b border-slate-200 px-4 py-3">
-              <div className="min-w-0">
-                <p className="truncate text-sm font-bold text-slate-900">
-                  {editing.name}
-                  {editing.content !== editing.orig && (
-                    <span className="ml-1.5 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
-                      수정됨
-                    </span>
-                  )}
-                </p>
-                <p className="truncate font-mono text-[11px] text-slate-500">{editing.path}</p>
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={saving}
-                  onClick={() => void handleSaveEditor()}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
-                >
-                  {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
-                  저장 (Ctrl+S)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setEditing(null)}
-                  className="rounded-xl border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-50"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
+      <Modal
+        open={Boolean(editing)}
+        title={editing?.name ?? ""}
+        titleExtra={
+          editing && editing.content !== editing.orig ? (
+            <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
+              수정됨
+            </span>
+          ) : undefined
+        }
+        onClose={() => void handleCloseEditor()}
+        maxWidth="xl"
+        disableClose={saving}
+      >
+        {editing && (
+          <div className="flex h-[70vh] flex-col gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="truncate font-mono text-[11px] text-slate-500">{editing.path}</p>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => void handleSaveEditor()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+              >
+                {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+                저장 (Ctrl+S)
+              </button>
             </div>
             <textarea
               value={editing.content}
@@ -489,38 +596,29 @@ export function WorkspaceFileBrowser({ refreshSignal, onNotify }: WorkspaceFileB
                 }
               }}
               spellCheck={false}
-              className="flex-1 resize-none bg-slate-50 p-4 font-mono text-xs leading-relaxed text-slate-900 focus:bg-white focus:outline-none"
+              className="flex-1 resize-none rounded-xl border border-slate-200 bg-slate-50 p-4 font-mono text-[16px] leading-relaxed text-slate-900 focus:border-[#2563EB] focus:bg-white focus:outline-none md:text-xs"
             />
           </div>
-        </div>
-      )}
+        )}
+      </Modal>
 
       {/* Image Preview Modal */}
-      {imagePreview && (
-        <div
-          onClick={() => setImagePreview(null)}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/70 p-4 backdrop-blur-xs"
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="max-h-[85vh] max-w-4xl overflow-hidden rounded-2xl bg-white shadow-xl"
-          >
-            <div className="flex items-center justify-between border-b border-slate-200 px-4 py-2.5">
-              <span className="truncate text-xs font-semibold text-slate-900">{imagePreview.name}</span>
-              <button
-                type="button"
-                onClick={() => setImagePreview(null)}
-                className="rounded-lg p-1 text-slate-500 hover:bg-slate-100"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <div className="flex max-h-[75vh] items-center justify-center bg-slate-100 p-3">
-              <img src={imagePreview.url} alt={imagePreview.name} className="max-h-[70vh] max-w-full rounded object-contain" />
-            </div>
+      <Modal
+        open={Boolean(imagePreview)}
+        title={imagePreview?.name ?? ""}
+        onClose={() => setImagePreview(null)}
+        maxWidth="xl"
+      >
+        {imagePreview && (
+          <div className="flex max-h-[75vh] items-center justify-center rounded-xl bg-slate-100 p-3">
+            <img
+              src={imagePreview.url}
+              alt={imagePreview.name}
+              className="max-h-[70vh] max-w-full rounded object-contain"
+            />
           </div>
-        </div>
-      )}
+        )}
+      </Modal>
     </div>
   );
 }

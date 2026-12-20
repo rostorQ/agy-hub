@@ -1,4 +1,4 @@
-import { AttachmentItem } from "./api";
+import { AttachmentItem, requestJson } from "./api";
 
 export interface DelegationTarget {
   agent_id: string;
@@ -15,6 +15,7 @@ export interface DelegationTarget {
 export interface DelegationResult {
   kind: "task" | "handoff";
   id: string;
+  work_order_id?: string;
   state: string;
   mode?: "manual_copy" | "webhook";
   agent_id: string;
@@ -38,25 +39,7 @@ export interface RecentDelegationItem {
 }
 
 async function delegateFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`/api/delegate${path}`, {
-    credentials: "same-origin",
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers ?? {}),
-    },
-    ...init,
-  });
-  if (!res.ok) {
-    let detail = `HTTP ${res.status}`;
-    try {
-      const data = (await res.json()) as { detail?: string };
-      if (data.detail) detail = data.detail;
-    } catch {
-      // ignore
-    }
-    throw new Error(detail);
-  }
-  return (await res.json()) as T;
+  return requestJson<T>(`/api/delegate${path}`, init);
 }
 
 export const delegateApi = {

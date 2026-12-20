@@ -216,6 +216,7 @@ async def sync_all_peers(fresh: bool = False) -> None:
 def _convert_peer_attachments(worker_id: str, raw_attachments: list[dict[str, Any]]) -> list[dict[str, str]]:
     """Map shared /workspace artifact paths into Agy Hub /api/files/artifact/... URLs."""
     work_base = Path(settings.workspace_work_dir).resolve()
+    ws_root = Path(settings.workspace_root_dir).resolve()
     work_base.mkdir(parents=True, exist_ok=True)
     results: list[dict[str, str]] = []
 
@@ -232,6 +233,9 @@ def _convert_peer_attachments(worker_id: str, raw_attachments: list[dict[str, An
             continue
         try:
             rp = p.resolve()
+            if not (rp.is_relative_to(work_base) or rp.is_relative_to(ws_root)):
+                logger.warning("Blocked peer attachment outside workspace: %s", raw_path)
+                continue
             if rp.is_relative_to(work_base):
                 rel = rp.relative_to(work_base).as_posix()
             else:
@@ -257,19 +261,21 @@ def _convert_peer_attachments(worker_id: str, raw_attachments: list[dict[str, An
 async def _update_job_progress(job_id: int, output_markdown: str, conversation_id: str | None) -> None:
     async with get_db() as db:
         if conversation_id:
-            await db.execute(
-                "UPDATE agy_jobs SET output_markdown = ?, conversation_id = ? WHERE id = ?",
+            cur = await db.execute(
+                "UPDATE agy_jobs SET output_markdown = ?, conversation_id = ? WHERE id = ? AND status = 'running'",
                 (output_markdown, conversation_id.strip(), job_id),
             )
         else:
-            await db.execute(
-                "UPDATE agy_jobs SET output_markdown = ? WHERE id = ?",
+            cur = await db.execute(
+                "UPDATE agy_jobs SET output_markdown = ? WHERE id = ? AND status = 'running'",
                 (output_markdown, job_id),
             )
         await db.commit()
-        cur = await db.execute("SELECT * FROM agy_jobs WHERE id = ?", (job_id,))
-        row = await cur.fetchone()
-        await cur.close()
+        if cur.rowcount == 0:
+            return
+        cur2 = await db.execute("SELECT * FROM agy_jobs WHERE id = ?", (job_id,))
+        row = await cur2.fetchone()
+        await cur2.close()
     if row:
         await broker.publish("agy.job.updated", _row_to_job(row))
 
@@ -491,14 +497,24 @@ async def _run_direct_job(job_id: int) -> None:
             logger.warning("SSE stream interrupted for job #%s (%s), falling back to poll: %s", job_id, chosen_peer, stream_exc)
 
         if not final_data or final_data.get("status") == "running":
-            # Fallback poll until terminal state
-            while True:
-                polled = await _peer_request(
-                    base_url,
-                    "GET",
-                    f"/tasks/{urllib.parse.quote(peer_task_id, safe='')}?wait_sec=20",
-                    timeout=35.0,
-                )
+            # Bounded fallback poll (max 90 x 20s = 30 min) with transient error tolerance
+            consecutive_errors = 0
+            for _ in range(90):
+                try:
+                    polled = await _peer_request(
+                        base_url,
+                        "GET",
+                        f"/tasks/{urllib.parse.quote(peer_task_id, safe='')}?wait_sec=20",
+                        timeout=35.0,
+                    )
+                    consecutive_errors = 0
+                except Exception as poll_exc:
+                    consecutive_errors += 1
+                    if consecutive_errors >= 3:
+                        raise poll_exc
+                    await asyncio.sleep(2.0 * consecutive_errors)
+                    continue
+
                 st = str(polled.get("status") or "")
                 if st != "running":
                     final_data = polled
@@ -508,6 +524,8 @@ async def _run_direct_job(job_id: int) -> None:
                     str(polled.get("output_markdown") or polled.get("partial_output") or ""),
                     str(polled.get("conversation_id") or "") or None,
                 )
+            else:
+                final_data = {"status": "failed", "error": "피어 응답 폴링 최대 시간(30분)을 초과했습니다."}
 
         final_status = str(final_data.get("status") or "failed")
         if final_status not in ("done", "failed", "cancelled"):
@@ -598,6 +616,27 @@ def start_peer_sync() -> None:
         return
     if _sync_task is None or _sync_task.done():
         _sync_task = asyncio.create_task(_peer_sync_loop())
+
+
+async def cancel_all_active_peer_tasks() -> int:
+    """Cancel every active peer task on agy-1/2/3 when global Kill Switch is triggered."""
+    cancelled = 0
+    for job_id, (base_url, peer_task_id) in list(_active_peer_tasks.items()):
+        try:
+            await _peer_request(
+                base_url,
+                "POST",
+                f"/tasks/{urllib.parse.quote(peer_task_id, safe='')}/cancel",
+                {},
+                timeout=10.0,
+            )
+            cancelled += 1
+        except Exception as exc:
+            logger.debug("Peer cancel failed for job #%s (%s): %s", job_id, peer_task_id, exc)
+    for t in list(_dispatch_tasks.values()):
+        if not t.done():
+            t.cancel()
+    return cancelled
 
 
 async def stop_peer_sync() -> None:

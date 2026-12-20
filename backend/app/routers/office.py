@@ -8,7 +8,9 @@ import re
 from typing import Any
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+import html as html_lib
+from urllib.parse import quote
 from pydantic import BaseModel, Field
 
 from app.a2a_client import A2AClientError, AsyncA2AClient
@@ -25,6 +27,12 @@ from app.guardrails import (
     guardrails,
 )
 from app.peer_direct import _peer_request, _pick_best_peer, parse_peer_nodes
+from app.queue_sync import (
+    cancel_linked_work_order,
+    enqueue_external_work_order,
+    is_external_queue_agent,
+    sync_approval_resolution_to_queue,
+)
 from app.security import require_auth
 
 logger = logging.getLogger(__name__)
@@ -211,6 +219,13 @@ async def _create_artifact(
         """,
         (aid, task_id, agent_id, clean_title, mime_type, content, now_iso),
     )
+    await db.execute(
+        """
+        INSERT INTO office_artifact_versions (artifact_id, task_id, version_no, title, content, note, created_at)
+        VALUES (?, ?, 1, ?, ?, '초기 생성', ?)
+        """,
+        (aid, task_id, clean_title, content, now_iso),
+    )
     _save_artifact_to_workspace(clean_title, content)
     return {
         "id": aid,
@@ -297,6 +312,55 @@ async def _run_office_task(task_id: str, revision_comment: str = "") -> None:
             # Guardrail: check Kill Switch and token/cost quota before executing
             est_in = estimate_tokens(task["prompt"] + revision_comment)
             await guardrails.check_quota(agent_key, est_in)
+
+            # External bridge/connector agent: automatically push to dedicated queue-db and await response
+            is_ext, ext_slug = is_external_queue_agent(agent)
+            if is_ext:
+                full_prompt = task["prompt"]
+                if revision_comment.strip():
+                    full_prompt += f"\n\n[수정 요청 피드백]\n{revision_comment.strip()}"
+                wo = await enqueue_external_work_order(
+                    title=task["title"],
+                    prompt=full_prompt,
+                    role_tag=ext_slug,
+                    source_type="office_task",
+                    source_id=task_id,
+                    agent_name=agent.get("name") or ext_slug,
+                    cost_tier="oauth_free",
+                    require_approval=must_approve,
+                    revision_key=f"rev_{uuid.uuid4().hex[:6]}" if revision_comment.strip() else "",
+                )
+                now_iso = settings.now_iso()
+                wait_msg = f"전용 작업큐(queue-db)에 자동 등록됨 · 외부 에이전트({agent['name']}) 처리 대기 중 ({wo['id']})"
+                await db.execute(
+                    "UPDATE office_tasks SET state = 'working', progress = 25, draft_output = ?, updated_at = ? WHERE id = ?",
+                    (f"외부 에이전트({agent['name']})가 전용 작업큐 `{wo['id']}`를 처리 중입니다.", now_iso, task_id),
+                )
+                if agent.get("id"):
+                    await db.execute(
+                        "UPDATE office_agents SET status = 'working' WHERE id = ?",
+                        (agent["id"],),
+                    )
+                await _add_task_event(
+                    db,
+                    task_id,
+                    "working",
+                    wait_msg,
+                    {"work_order_id": wo["id"], "role_tag": ext_slug, "mode": "queue_db"},
+                )
+                await db.commit()
+                await broker.publish(
+                    "office.task_state",
+                    {
+                        "task_id": task_id,
+                        "agent_id": agent.get("id"),
+                        "state": "working",
+                        "progress": 25,
+                        "message": wait_msg,
+                        "work_order_id": wo["id"],
+                    },
+                )
+                return
 
             now_iso = settings.now_iso()
             await db.execute(
@@ -663,6 +727,59 @@ async def get_office_task_events(task_id: str) -> list[dict[str, Any]]:
     return [_row_to_event(r) for r in rows]
 
 
+@router.post("/tasks/{task_id}/cancel")
+async def cancel_office_task(task_id: str) -> dict[str, Any]:
+    now_iso = settings.now_iso()
+    async with get_db() as db:
+        cur = await db.execute("SELECT * FROM office_tasks WHERE id = ?", (task_id,))
+        row = await cur.fetchone()
+        await cur.close()
+        if not row:
+            raise HTTPException(status_code=404, detail="작업을 찾을 수 없습니다.")
+        task = _row_to_task(row)
+        await db.execute(
+            "UPDATE office_tasks SET state = 'paused', decision = '사용자 중단', updated_at = ? WHERE id = ?",
+            (now_iso, task_id),
+        )
+        if task.get("agent_id"):
+            await db.execute("UPDATE office_agents SET status = 'idle' WHERE id = ?", (task["agent_id"],))
+        await _add_task_event(db, task_id, "paused", "사용자가 작업을 중단했습니다.")
+        await db.commit()
+    await cancel_linked_work_order("office_task", task_id, reason="오피스 작업 수동 중단")
+    await broker.publish(
+        "office.task_state",
+        {"task_id": task_id, "agent_id": task.get("agent_id"), "state": "paused", "progress": task["progress"]},
+    )
+    return {"ok": True, "id": task_id, "state": "paused"}
+
+
+@router.post("/tasks/{task_id}/retry")
+async def retry_office_task(task_id: str) -> dict[str, Any]:
+    if guardrails.kill_switch_on:
+        raise HTTPException(status_code=409, detail="긴급 정지(Kill Switch)가 활성화되어 재실행할 수 없습니다.")
+    now_iso = settings.now_iso()
+    async with get_db() as db:
+        cur = await db.execute("SELECT * FROM office_tasks WHERE id = ?", (task_id,))
+        row = await cur.fetchone()
+        await cur.close()
+        if not row:
+            raise HTTPException(status_code=404, detail="작업을 찾을 수 없습니다.")
+        task = _row_to_task(row)
+        await db.execute(
+            "UPDATE office_tasks SET state = 'submitted', progress = 10, decision = '', updated_at = ? WHERE id = ?",
+            (now_iso, task_id),
+        )
+        await _add_task_event(db, task_id, "submitted", "사용자가 작업 재실행을 요청했습니다.")
+        await db.commit()
+    await broker.publish(
+        "office.task_state",
+        {"task_id": task_id, "agent_id": task.get("agent_id"), "state": "submitted", "progress": 10},
+    )
+    bg = asyncio.create_task(_run_office_task(task_id, revision_comment="재실행 요청"))
+    guardrails.register_task(bg)
+    return {"ok": True, "id": task_id, "state": "submitted"}
+
+
 @router.delete("/tasks/{task_id}")
 async def delete_office_task(task_id: str) -> dict[str, Any]:
     async with get_db() as db:
@@ -759,6 +876,9 @@ async def _resolve_approval_core(
             raise HTTPException(status_code=404, detail="결재 대상 작업을 찾을 수 없습니다.")
         task = _row_to_task(row)
 
+        if ap_row and str(ap_row["status"]) != "pending":
+            return {"id": ap_id or task_id, "task_id": task_id, "state": task["state"], "artifact": None}
+
         if action == "approve":
             content = task["draft_output"].strip() or f"# {task['title']}\n\n승인 완료 산출물입니다."
             if note:
@@ -831,6 +951,11 @@ async def _resolve_approval_core(
     elif action == "request_edits":
         bg = asyncio.create_task(_run_office_task(task_id, revision_comment=note))
         guardrails.register_task(bg)
+
+    if action == "approve":
+        await sync_approval_resolution_to_queue(task_id, approved=True, reviewer_note=note)
+    elif action == "reject":
+        await sync_approval_resolution_to_queue(task_id, approved=False, reviewer_note=note)
 
     return {"id": ap_id or task_id, "task_id": task_id, "state": next_state, "artifact": artifact_created}
 
@@ -952,6 +1077,144 @@ async def list_office_artifacts(limit: int = Query(default=100, ge=1, le=200)) -
         rows = await cur.fetchall()
         await cur.close()
     return [_row_to_artifact(r) for r in rows]
+
+
+@router.get("/artifacts/{artifact_id}/download")
+async def download_office_artifact(
+    artifact_id: str,
+    fmt: str = Query(default="md", alias="format", pattern="^(md|html)$"),
+) -> Response:
+    async with get_db() as db:
+        cur = await db.execute("SELECT * FROM office_artifacts WHERE id = ?", (artifact_id,))
+        row = await cur.fetchone()
+        await cur.close()
+    if not row:
+        raise HTTPException(status_code=404, detail="산출물을 찾을 수 없습니다.")
+    art = _row_to_artifact(row)
+    safe_base = re.sub(r'[\\/:*?"<>|\r\n]+', "_", art["title"] or art["id"]).strip(" ._")[:80] or art["id"]
+
+    if fmt == "html":
+        escaped_title = html_lib.escape(art["title"])
+        escaped_body = html_lib.escape(art["content"])
+        html_doc = (
+            "<!doctype html><html lang='ko'><head><meta charset='utf-8'>"
+            f"<title>{escaped_title}</title>"
+            "<style>body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Noto Sans KR',sans-serif;"
+            "max-width:860px;margin:32px auto;padding:0 20px;line-height:1.65;color:#0f172a;}"
+            "pre{white-space:pre-wrap;word-break:break-word;background:#f8fafc;border:1px solid #e2e8f0;"
+            "padding:20px;border-radius:12px;font-family:inherit;font-size:15px;}"
+            "@media print{body{margin:0;padding:0;}pre{border:0;background:#fff;}}</style>"
+            f"</head><body><h1>{escaped_title}</h1>"
+            f"<p style='color:#64748b;font-size:12px'>ID: {html_lib.escape(art['id'])} · {html_lib.escape(art['created_at'])}</p>"
+            f"<pre>{escaped_body}</pre></body></html>"
+        )
+        filename = f"{safe_base}.html"
+        return Response(
+            content=html_doc.encode("utf-8"),
+            media_type="text/html; charset=utf-8",
+            headers={
+                "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
+                "Content-Security-Policy": "sandbox",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    filename = f"{safe_base}.md"
+    return Response(
+        content=art["content"].encode("utf-8"),
+        media_type="text/markdown; charset=utf-8",
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.get("/artifacts/{artifact_id}/versions")
+async def list_artifact_versions(artifact_id: str) -> list[dict[str, Any]]:
+    async with get_db() as db:
+        cur = await db.execute(
+            """
+            SELECT id, artifact_id, task_id, version_no, title, content, note, created_at
+            FROM office_artifact_versions
+            WHERE artifact_id = ?
+            ORDER BY version_no DESC, id DESC
+            """,
+            (artifact_id,),
+        )
+        rows = await cur.fetchall()
+        await cur.close()
+        if not rows:
+            a_cur = await db.execute("SELECT * FROM office_artifacts WHERE id = ?", (artifact_id,))
+            a_row = await a_cur.fetchone()
+            await a_cur.close()
+            if a_row:
+                art = _row_to_artifact(a_row)
+                return [
+                    {
+                        "id": 0,
+                        "artifact_id": art["id"],
+                        "task_id": art["task_id"],
+                        "version_no": 1,
+                        "title": art["title"],
+                        "content": art["content"],
+                        "note": "현재 버전",
+                        "created_at": art["created_at"],
+                    }
+                ]
+    return [
+        {
+            "id": int(r["id"]),
+            "artifact_id": str(r["artifact_id"]),
+            "task_id": str(r["task_id"]),
+            "version_no": int(r["version_no"]),
+            "title": str(r["title"]),
+            "content": str(r["content"]),
+            "note": str(r["note"] or ""),
+            "created_at": str(r["created_at"]),
+        }
+        for r in rows
+    ]
+
+
+@router.post("/artifacts/{artifact_id}/versions/{version_id}/restore")
+async def restore_artifact_version(artifact_id: str, version_id: int) -> dict[str, Any]:
+    now_iso = settings.now_iso()
+    async with get_db() as db:
+        v_cur = await db.execute(
+            "SELECT * FROM office_artifact_versions WHERE id = ? AND artifact_id = ?",
+            (version_id, artifact_id),
+        )
+        v_row = await v_cur.fetchone()
+        await v_cur.close()
+        if not v_row:
+            raise HTTPException(status_code=404, detail="복원할 버전을 찾을 수 없습니다.")
+
+        mx_cur = await db.execute(
+            "SELECT COALESCE(MAX(version_no), 0) AS mx FROM office_artifact_versions WHERE artifact_id = ?",
+            (artifact_id,),
+        )
+        mx_row = await mx_cur.fetchone()
+        await mx_cur.close()
+        next_ver = int((mx_row["mx"] if mx_row else 0) or 0) + 1
+
+        content = str(v_row["content"])
+        title = str(v_row["title"])
+        await db.execute(
+            "UPDATE office_artifacts SET content = ?, title = ? WHERE id = ?",
+            (content, title, artifact_id),
+        )
+        await db.execute(
+            """
+            INSERT INTO office_artifact_versions (artifact_id, task_id, version_no, title, content, note, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (artifact_id, str(v_row["task_id"]), next_ver, title, content, f"v{v_row['version_no']}에서 복원됨", now_iso),
+        )
+        await db.commit()
+    _save_artifact_to_workspace(title, content)
+    await broker.publish("office.updated", {"artifact_restored": artifact_id, "version_no": next_ver})
+    return {"ok": True, "artifact_id": artifact_id, "version_no": next_ver}
 
 
 @router.delete("/artifacts/{artifact_id}")
@@ -1171,6 +1434,16 @@ async def _run_a2a_pipeline(task_id: str, title: str, prompt: str, mode: str, re
 
 @router.post("/tasks/run", status_code=status.HTTP_201_CREATED)
 async def run_office_a2a_pipeline(payload: A2APipelineRunRequest) -> dict[str, Any]:
+    if guardrails.kill_switch_on:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="긴급 정지(Kill Switch)가 활성화되어 새 파이프라인을 실행할 수 없습니다.",
+        )
+    try:
+        await guardrails.check_quota("_pipeline", estimate_tokens(payload.prompt))
+    except BudgetExceededError as exc:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
+
     has_peers = bool(parse_peer_nodes())
     if payload.force_mode in ("peer", "mock", "a2a"):
         mode = payload.force_mode

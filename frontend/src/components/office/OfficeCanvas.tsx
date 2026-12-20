@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ClipboardCheck, Copy, Link2, Plus, X } from "lucide-react";
 import { OfficeAgent, OfficeAgentStatus, OfficeEdge } from "../../lib/officeApi";
 import { DeskIcon } from "./DeskIcon";
@@ -64,6 +64,17 @@ export function OfficeCanvas({
   } | null>(null);
 
   const [connectingFrom, setConnectingFrom] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!connectingFrom) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setConnectingFrom(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [connectingFrom]);
   const canvasRef = useRef<HTMLDivElement | null>(null);
 
   const getPos = (a: OfficeAgent) => {
@@ -267,6 +278,11 @@ export function OfficeCanvas({
                 onPointerDown={(e) => {
                   if ((e.target as HTMLElement).closest("button")) return;
                   e.stopPropagation();
+                  try {
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                  } catch {
+                    // ignore
+                  }
                   setDragging({
                     id: agent.id,
                     startClientX: e.clientX,
@@ -284,6 +300,7 @@ export function OfficeCanvas({
                   minHeight: NODE_H,
                   borderColor: isSelected ? "#2563EB" : meta.border,
                   opacity: agent.enabled ? 1 : 0.55,
+                  touchAction: "none",
                 }}
                 className={`absolute z-20 cursor-grab rounded-xl border bg-white p-3 text-[#0F172A] shadow-sm transition-shadow active:cursor-grabbing ${
                   isSelected ? "ring-2 ring-[#2563EB]/25" : "hover:shadow-md"

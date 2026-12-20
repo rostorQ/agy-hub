@@ -251,6 +251,20 @@ CREATE TABLE IF NOT EXISTS office_usage_ledger (
 CREATE INDEX IF NOT EXISTS idx_office_usage_agent_date
     ON office_usage_ledger (agent_id, usage_date);
 
+CREATE TABLE IF NOT EXISTS office_artifact_versions (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    artifact_id TEXT NOT NULL REFERENCES office_artifacts(id) ON DELETE CASCADE,
+    task_id     TEXT NOT NULL,
+    version_no  INTEGER NOT NULL DEFAULT 1,
+    title       TEXT NOT NULL,
+    content     TEXT NOT NULL,
+    note        TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_office_art_ver
+    ON office_artifact_versions (artifact_id, version_no DESC);
+
 CREATE TABLE IF NOT EXISTS bridge_handoffs (
     id                  TEXT PRIMARY KEY,
     run_id              TEXT,
@@ -271,6 +285,42 @@ CREATE TABLE IF NOT EXISTS bridge_handoffs (
 
 CREATE INDEX IF NOT EXISTS idx_bridge_handoffs_status
     ON bridge_handoffs (status, expires_at);
+
+CREATE TABLE IF NOT EXISTS work_orders (
+    id                         TEXT PRIMARY KEY,
+    idempotency_key            TEXT UNIQUE,
+    title                      TEXT NOT NULL,
+    prompt                     TEXT NOT NULL,
+    role_tag                   TEXT NOT NULL DEFAULT 'general',
+    required_capabilities_json TEXT NOT NULL DEFAULT '[]',
+    cost_tier                  TEXT NOT NULL DEFAULT 'oauth_free'
+                               CHECK (cost_tier IN ('oauth_free', 'standard', 'premium')),
+    priority                   INTEGER NOT NULL DEFAULT 5 CHECK (priority BETWEEN 1 AND 10),
+    depends_on_json            TEXT NOT NULL DEFAULT '[]',
+    input_files_json           TEXT NOT NULL DEFAULT '[]',
+    expected_output            TEXT NOT NULL DEFAULT 'markdown_report',
+    acceptance_criteria        TEXT NOT NULL DEFAULT '',
+    require_approval           INTEGER NOT NULL DEFAULT 0 CHECK (require_approval IN (0, 1)),
+    status                     TEXT NOT NULL DEFAULT 'pending'
+                               CHECK (status IN ('blocked', 'pending', 'working', 'input-required', 'completed', 'dead', 'cancelled')),
+    claimed_by                 TEXT NOT NULL DEFAULT '',
+    lease_until                TEXT,
+    retry_count                INTEGER NOT NULL DEFAULT 0,
+    max_retries                INTEGER NOT NULL DEFAULT 3,
+    result_markdown            TEXT NOT NULL DEFAULT '',
+    output_file_path           TEXT NOT NULL DEFAULT '',
+    quality_report_json        TEXT NOT NULL DEFAULT '{}',
+    last_error                 TEXT NOT NULL DEFAULT '',
+    created_at                 TEXT NOT NULL,
+    updated_at                 TEXT NOT NULL,
+    completed_at               TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_work_orders_status_prio
+    ON work_orders (status, priority DESC, created_at ASC);
+
+CREATE INDEX IF NOT EXISTS idx_work_orders_lease
+    ON work_orders (status, lease_until);
 
 CREATE TABLE IF NOT EXISTS message_rules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

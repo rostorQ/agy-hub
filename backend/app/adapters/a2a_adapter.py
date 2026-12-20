@@ -7,6 +7,7 @@ import urllib.parse
 
 from app.a2a_client import A2AClientError, AsyncA2AClient
 from app.adapters.base import AdapterResult, AgentAdapter
+from app.config import settings
 from app.peer_direct import _peer_request, _pick_best_peer, parse_peer_nodes
 
 logger = logging.getLogger(__name__)
@@ -47,7 +48,9 @@ class A2AAdapter(AgentAdapter):
                     )
                     if res.ok:
                         return res
-                    logger.warning("Direct peer %s failed (%s); falling back to simulator.", chosen, res.error)
+                    if not settings.use_mock_agents:
+                        return res
+                    logger.warning("Direct peer %s failed (%s); falling back to simulator (mock mode).", chosen, res.error)
 
         # 2) External HTTP A2A endpoint (standard /.well-known/agent.json + POST /tasks/send)
         if endpoint.startswith(("http://", "https://")):
@@ -62,8 +65,12 @@ class A2AAdapter(AgentAdapter):
                         mode="a2a_http",
                         conversation_id=conversation_id,
                     )
+                if not settings.use_mock_agents:
+                    return AdapterResult(ok=False, output="", mode="a2a_http", error="빈 응답이 반환되었습니다.")
             except A2AClientError as exc:
-                logger.warning("External A2A endpoint %s failed (%s); falling back to simulator.", endpoint, exc)
+                if not settings.use_mock_agents:
+                    return AdapterResult(ok=False, output="", mode="a2a_http", error=str(exc))
+                logger.warning("External A2A endpoint %s failed (%s); falling back to simulator (mock mode).", endpoint, exc)
 
         # 3) Built-in simulator fallback (ensures HITL & Artifacts flow always works out-of-the-box)
         await asyncio.sleep(1.0)

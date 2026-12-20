@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
@@ -12,8 +13,11 @@ from fastapi.staticfiles import StaticFiles
 from app import __version__
 from app.config import settings
 from app.db import get_db, init_db
+from app.guardrails import guardrails
 from app.peer_direct import start_peer_sync, stop_peer_sync
-from app.routers import agy, api_keys, auth, bridges, delegate, files, messages, office, ops, push, rules, system, topics
+from app.queue_db import queue_db
+from app.queue_sync import handle_pg_queue_notify
+from app.routers import agy, api_keys, auth, bridges, delegate, files, messages, office, ops, push, rules, system, topics, work_orders
 from app.webpush import ensure_vapid_keys
 
 logging.basicConfig(
@@ -22,16 +26,42 @@ logging.basicConfig(
 )
 
 
+async def _background_sweeper_loop() -> None:
+    """Periodic 30s sweeper for expired queue leases & overdue bridge handoffs."""
+    from app.adapters.bridge_adapters import expire_overdue_handoffs
+    from app.routers.work_orders import reclaim_expired_leases
+
+    while True:
+        try:
+            await asyncio.sleep(30.0)
+            await reclaim_expired_leases()
+            await expire_overdue_handoffs()
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logging.getLogger(__name__).debug("Background sweeper tick error: %s", exc)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     await init_db()
+    await guardrails.load_from_db()
+    queue_db.set_on_pg_notify(handle_pg_queue_notify)
+    await queue_db.init()
     async with get_db() as db:
         await ensure_vapid_keys(db)
     start_peer_sync()
+    sweeper_task = asyncio.create_task(_background_sweeper_loop(), name="queue-handoff-sweeper")
     try:
         yield
     finally:
+        sweeper_task.cancel()
+        try:
+            await sweeper_task
+        except asyncio.CancelledError:
+            pass
         await stop_peer_sync()
+        await queue_db.close()
 
 
 app = FastAPI(
@@ -81,6 +111,7 @@ app.include_router(agy.router)
 app.include_router(office.router)
 app.include_router(bridges.router)
 app.include_router(delegate.router)
+app.include_router(work_orders.router)
 app.include_router(ops.router)
 
 static_dir = settings.static_dir
